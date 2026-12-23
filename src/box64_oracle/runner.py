@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .assembler import BuiltElf
 from .parser import DumpedInstruction, MismatchEvent, parse_dynarec_dump, parse_test_mismatches
+from .state import check_native_x86_64_support, diff_states, parse_state_snapshot
 
 
 @dataclasses.dataclass(frozen=True)
@@ -65,6 +66,8 @@ class RunConfig:
     safeflags: Optional[int] = None
     x87double: Optional[int] = None
     full_range: bool = False
+    compare_native: bool = False
+    ignore_mxcsr_flags: bool = False
     extra_env: Dict[str, str] = dataclasses.field(default_factory=dict)
     timeout_sec: float = 30.0
 
@@ -82,6 +85,7 @@ class OracleReport:
     mismatches: List[MismatchEvent]
     command: List[str]
     box64_env: Dict[str, str]
+    native_comparison: Optional[Dict[str, object]] = None
     raw_output: Optional[str] = None
 
     def to_dict(self) -> Dict[str, object]:
@@ -101,6 +105,8 @@ class OracleReport:
             "command": self.command,
             "box64_env": self.box64_env,
         }
+        if self.native_comparison is not None:
+            out["native_comparison"] = self.native_comparison
         if self.raw_output is not None:
             out["raw_output"] = self.raw_output
         return out
@@ -181,6 +187,12 @@ def run_oracle(
         box64_env["BOX64_DYNAREC_X87DOUBLE"] = str(config.x87double)
     box64_env.update(config.extra_env)
 
+    box64_state_path = built.elf_path.parent / "box64_state.bin"
+    native_state_path = built.elf_path.parent / "native_state.bin"
+    if built.capture_state:
+        box64_state_path.unlink(missing_ok=True)
+        native_state_path.unlink(missing_ok=True)
+
     cmd: List[str] = []
     if qemu_bin:
         cmd.append(qemu_bin)
@@ -189,6 +201,8 @@ def run_oracle(
         if sysroot:
             cmd.extend(["-L", sysroot])
     cmd.extend([config.box64_bin, str(built.elf_path)])
+    if built.capture_state:
+        cmd.append(str(box64_state_path))
 
     env = os.environ.copy()
     env.update(box64_env)
@@ -252,8 +266,80 @@ def run_oracle(
         if built.test_start <= addr < built.snippet_end
     ]
 
+    native_comparison: Optional[Dict[str, object]] = None
+    native_failed = False
+    if config.compare_native:
+        if not built.capture_state:
+            native_comparison = {
+                "status": "skipped",
+                "reason": "ELF was built without capture_state=True",
+                "diffs": [],
+            }
+        else:
+            ok_host, skip_reason = check_native_x86_64_support(require_avx=built.capture_avx)
+            if not ok_host:
+                native_comparison = {
+                    "status": "skipped",
+                    "reason": skip_reason,
+                    "diffs": [],
+                }
+            else:
+                try:
+                    nproc = subprocess.run(
+                        [str(built.elf_path), str(native_state_path)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=config.timeout_sec,
+                        check=False,
+                    )
+                    if nproc.returncode != 0:
+                        native_comparison = {
+                            "status": "error",
+                            "reason": f"Native x86_64 execution exited with status {nproc.returncode}",
+                            "exit_code": nproc.returncode,
+                            "diffs": [],
+                        }
+                    elif not native_state_path.is_file() or not box64_state_path.is_file():
+                        native_comparison = {
+                            "status": "error",
+                            "reason": (
+                                "State snapshot missing "
+                                f"(native={native_state_path.is_file()}, box64={box64_state_path.is_file()})"
+                            ),
+                            "diffs": [],
+                        }
+                    else:
+                        native_st = parse_state_snapshot(native_state_path.read_bytes())
+                        box64_st = parse_state_snapshot(box64_state_path.read_bytes())
+                        ndiffs = diff_states(
+                            native_st,
+                            box64_st,
+                            compare_scratch=built.scratch_reg is not None,
+                            check_flags=built.flags_reg is not None,
+                            flags_reg=built.flags_reg,
+                            ignore_mxcsr_flags=config.ignore_mxcsr_flags,
+                        )
+                        native_failed = len(ndiffs) > 0
+                        native_comparison = {
+                            "status": "fail" if native_failed else "pass",
+                            "diff_count": len(ndiffs),
+                            "diffs": ndiffs,
+                        }
+                except subprocess.TimeoutExpired:
+                    native_comparison = {
+                        "status": "error",
+                        "reason": f"Native x86_64 execution timed out after {config.timeout_sec}s",
+                        "diffs": [],
+                    }
+                except (OSError, ValueError) as exc:
+                    native_comparison = {
+                        "status": "error",
+                        "reason": str(exc),
+                        "diffs": [],
+                    }
+
     error: Optional[str] = None
-    if mismatches:
+    if mismatches or native_failed:
         status = "fail"
     elif proc.returncode != 0:
         status = "error"
@@ -265,6 +351,9 @@ def run_oracle(
             f"(0x{built.test_start:x}-0x{built.snippet_end:x}); "
             "the instruction may have fallen back to the interpreter or failed to emit."
         )
+    elif native_comparison and native_comparison.get("status") == "error":
+        status = "error"
+        error = str(native_comparison.get("reason"))
     else:
         status = "pass"
 
@@ -280,5 +369,6 @@ def run_oracle(
         mismatches=mismatches,
         command=cmd,
         box64_env=box64_env,
+        native_comparison=native_comparison,
         raw_output=combined if include_raw else None,
     )

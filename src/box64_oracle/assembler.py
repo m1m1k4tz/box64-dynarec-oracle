@@ -38,6 +38,9 @@ class BuiltElf:
     flags_reg: Optional[str]
     disassembly: List[str]
     initial_state: Dict[str, object]
+    capture_state: bool = False
+    capture_avx: bool = False
+    scratch_reg: Optional[str] = None
 
 
 def parse_hex_bytes(spec: str) -> bytes:
@@ -143,6 +146,8 @@ def generate_assembly_source(
     scratch_reg: Optional[str] = None,
     check_flags: bool = True,
     flags_reg: str = "r15",
+    capture_state: bool = False,
+    capture_avx: bool = False,
 ) -> Tuple[str, Dict[str, object]]:
     """Generate GNU assembler (.s) source wrapping the snippet in a minimal static ELF."""
     if (asm is None) == (hex_bytes is None):
@@ -172,13 +177,31 @@ def generate_assembly_source(
     if scratch_reg_l and scratch_reg_l not in GPR_NAMES:
         raise ValueError(f"Unsupported scratch register: {scratch_reg!r}")
 
+    effective_mxcsr = mxcsr if mxcsr is not None else (0x1F80 if capture_state else None)
+
     rodata: List[str] = [".section .rodata", ".align 32"]
     init_code: List[str] = []
 
-    if mxcsr is not None:
+    if capture_state:
+        # Save entry rsp (pointing to argc/argv) before touching stack or registers.
+        init_code.append("    mov qword ptr [rip + __oracle_saved_rsp], rsp")
+
+    if effective_mxcsr is not None:
         rodata.append("__oracle_mxcsr:")
-        rodata.append(f"    .long 0x{mxcsr & 0xFFFFFFFF:08x}")
+        rodata.append(f"    .long 0x{effective_mxcsr & 0xFFFFFFFF:08x}")
         init_code.append("    ldmxcsr DWORD PTR [rip + __oracle_mxcsr]")
+
+    # When capturing final state for native comparison, zero unseeded vector regs
+    # so native x86_64 and Box64 start from identical architectural state.
+    if capture_state:
+        for i in range(16):
+            xname = f"xmm{i}"
+            yname = f"ymm{i}"
+            if xname not in xmms and yname not in ymms:
+                if capture_avx:
+                    init_code.append(f"    vpxor {yname}, {yname}, {yname}")
+                else:
+                    init_code.append(f"    pxor {xname}, {xname}")
 
     for reg, (lo, hi) in sorted(xmms.items()):
         # Skip XMM if the matching YMM register is also explicitly seeded.
@@ -201,10 +224,13 @@ def generate_assembly_source(
     init_code.append("    push 0x202")
     init_code.append("    popfq")
 
-    for reg, val in sorted(gprs.items()):
+    for reg in GPR_NAMES:
         if scratch_reg_l and reg == scratch_reg_l:
             continue
-        init_code.append(f"    movabs {reg}, 0x{val:016x}")
+        if reg in gprs:
+            init_code.append(f"    movabs {reg}, 0x{gprs[reg]:016x}")
+        elif capture_state:
+            init_code.append(f"    movabs {reg}, 0x0000000000000000")
 
     if scratch_reg_l:
         # Point scratch_reg to the middle of the 4KB scratch buffer so both + and - offsets are safe.
@@ -223,12 +249,25 @@ def generate_assembly_source(
         if syntax == "att":
             body.append(".intel_syntax noprefix")
 
-    out: List[str] = [
-        ".intel_syntax noprefix",
+    bss: List[str] = [
         ".bss",
         ".align 64",
         "__oracle_scratch:",
         "    .skip 4096",
+    ]
+    if capture_state:
+        bss.extend([
+            ".align 8",
+            "__oracle_saved_rsp:",
+            "    .skip 8",
+            ".align 64",
+            "__oracle_state:",
+            "    .skip 736",
+        ])
+
+    out: List[str] = [
+        ".intel_syntax noprefix",
+        *bss,
         "",
     ]
     if len(rodata) > 2:
@@ -269,6 +308,56 @@ def generate_assembly_source(
     out.extend([
         "    nop",
         "__oracle_test_end:",
+    ])
+
+    if capture_state:
+        meta_flags = (1 if capture_avx else 0) | (2 if scratch_reg_l else 0)
+        # Save all 15 GPRs before clobbering any register (RIP-relative mov preserves flags).
+        for idx, reg in enumerate(GPR_NAMES):
+            out.append(f"    mov qword ptr [rip + __oracle_state + {idx * 8}], {reg}")
+        out.extend([
+            "    pushfq",
+            "    pop rax",
+            "    mov qword ptr [rip + __oracle_state + 120], rax",
+            "    stmxcsr dword ptr [rip + __oracle_state + 128]",
+            f"    mov dword ptr [rip + __oracle_state + 132], {meta_flags}",
+        ])
+        for i in range(16):
+            off = 160 + i * 32
+            if capture_avx:
+                out.append(f"    vmovdqu YMMWORD PTR [rip + __oracle_state + {off}], ymm{i}")
+            else:
+                out.append(f"    movdqu XMMWORD PTR [rip + __oracle_state + {off}], xmm{i}")
+        # Copy 64-byte center window of __oracle_scratch into offset 672..735.
+        for q in range(8):
+            out.append(f"    mov rax, qword ptr [rip + __oracle_scratch + {2048 + q * 8}]")
+            out.append(f"    mov qword ptr [rip + __oracle_state + {672 + q * 8}], rax")
+        # If argv[1] is provided, write the 736-byte snapshot to that path.
+        out.extend([
+            "    mov rsp, qword ptr [rip + __oracle_saved_rsp]",
+            "    cmp qword ptr [rsp], 2",
+            "    jl __oracle_exit",
+            "    mov eax, 257",
+            "    mov edi, -100",
+            "    mov rsi, qword ptr [rsp + 16]",
+            "    mov edx, 0x241",
+            "    mov r10d, 0x1a4",
+            "    syscall",
+            "    test rax, rax",
+            "    js __oracle_exit",
+            "    mov r12, rax",
+            "    mov eax, 1",
+            "    mov rdi, r12",
+            "    lea rsi, [rip + __oracle_state]",
+            "    mov edx, 736",
+            "    syscall",
+            "    mov eax, 3",
+            "    mov rdi, r12",
+            "    syscall",
+            "__oracle_exit:",
+        ])
+
+    out.extend([
         "    mov eax, 231",
         "    xor edi, edi",
         "    syscall",
@@ -286,10 +375,12 @@ def generate_assembly_source(
             k: f"0x{q3:016x}_{q2:016x}_{q1:016x}_{q0:016x}"
             for k, (q0, q1, q2, q3) in sorted(ymms.items())
         },
-        "mxcsr": f"0x{mxcsr & 0xFFFFFFFF:08x}" if mxcsr is not None else None,
+        "mxcsr": f"0x{effective_mxcsr & 0xFFFFFFFF:08x}" if effective_mxcsr is not None else None,
         "scratch_reg": scratch_reg_l,
         "check_flags": check_flags,
         "flags_reg": flags_reg_l if check_flags else None,
+        "capture_state": capture_state,
+        "capture_avx": capture_avx,
     }
     return "\n".join(out), initial_state
 
@@ -347,6 +438,8 @@ def build_test_elf(
     scratch_reg: Optional[str] = None,
     check_flags: bool = True,
     flags_reg: str = "r15",
+    capture_state: bool = False,
+    capture_avx: bool = False,
     assembler_bin: str = "as",
     linker_bin: str = "ld",
 ) -> BuiltElf:
@@ -362,6 +455,8 @@ def build_test_elf(
         scratch_reg=scratch_reg,
         check_flags=check_flags,
         flags_reg=flags_reg,
+        capture_state=capture_state,
+        capture_avx=capture_avx,
     )
     src_path = work_dir / "oracle_test.s"
     obj_path = work_dir / "oracle_test.o"
@@ -407,4 +502,7 @@ def build_test_elf(
         flags_reg=flags_reg.lower() if check_flags else None,
         disassembly=disasm,
         initial_state=initial_state,
+        capture_state=capture_state,
+        capture_avx=capture_avx,
+        scratch_reg=scratch_reg.lower() if scratch_reg else None,
     )

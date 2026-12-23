@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
+import re
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -20,7 +20,10 @@ from .assembler import (
     parse_u128,
     parse_u256,
 )
+from .batch import build_batch_cases, parse_seeds_spec, run_batch
 from .runner import ARCH_PROFILES, RunConfig, run_oracle
+
+YMM_MENTION_RE = re.compile(r"\bymm(?:1[0-5]|[0-9])\b", re.IGNORECASE)
 
 
 def _parse_kv(items: Sequence[str], flag_name: str) -> List[Tuple[str, str]]:
@@ -39,7 +42,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description=(
             "Assemble an x86_64 instruction or raw hex bytes into a minimal ELF, "
             "execute it under Box64 (+ QEMU-user) with BOX64_DYNAREC_TEST and "
-            "BOX64_DYNAREC_DUMP, and emit a structured JSON pass/fail report."
+            "BOX64_DYNAREC_DUMP, optionally compare against native x86_64 silicon "
+            "or sweep multiple seeds/FP edge cases/MXCSR rounding modes, and emit "
+            "a structured JSON pass/fail report."
         ),
     )
 
@@ -102,7 +107,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--seed-avx",
         action="store_true",
-        help="When --seed is set, seed full 256-bit YMM0-YMM15 registers via vmovdqa.",
+        help="When seeding (or running --fp-edges), seed full 256-bit YMM registers via vmovdqa.",
     )
     p.add_argument(
         "--reg",
@@ -134,6 +139,59 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--scratch-reg",
         default=None,
         help="Point this GPR to the center of a 4KB writable scratch buffer.",
+    )
+
+    # Native x86_64 ground-truth comparison
+    p.add_argument(
+        "--compare-native",
+        action="store_true",
+        help=(
+            "Also execute the exact same ELF natively on the x86_64 host and diff final "
+            "GPR, RFLAGS, MXCSR, XMM/YMM, and scratch memory state against Box64 "
+            "(catches shared Interpreter+DynaRec bugs)."
+        ),
+    )
+    p.add_argument(
+        "--capture-avx",
+        action="store_true",
+        help="Capture full 256-bit YMM0-YMM15 registers in --compare-native snapshots.",
+    )
+    p.add_argument(
+        "--ignore-mxcsr-flags",
+        action="store_true",
+        help=(
+            "When using --compare-native, mask MXCSR sticky exception bits (0-5: IE/DE/ZE/OE/UE/PE) "
+            "while still checking MXCSR control/rounding bits and all register values."
+        ),
+    )
+
+    # Batch sweep options
+    p.add_argument(
+        "--seeds",
+        default=None,
+        metavar="SPEC",
+        help="Batch-run across multiple PRNG seeds (e.g. '5' for 0..4, '1,7,42', or '10..15').",
+    )
+    p.add_argument(
+        "--fp-edges",
+        action="store_true",
+        help="Batch-run curated IEEE-754 FP edge cases (+/-0, normals, subnormals, +/-Inf, qNaN/sNaN, int bounds).",
+    )
+    p.add_argument(
+        "--fp-precision",
+        choices=("f32", "f64", "both"),
+        default="both",
+        help="Floating-point precision sets used with --fp-edges (default: both).",
+    )
+    p.add_argument(
+        "--rounding-modes",
+        action="store_true",
+        help="Sweep all 4 IEEE-754 MXCSR rounding modes (RNE, RDN, RUP, RTZ).",
+    )
+    p.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="In batch mode, stop after the first failing or errored case.",
     )
 
     # EFLAGS verification
@@ -176,7 +234,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--keep-elf",
         default=None,
-        help="Optional directory path to preserve the generated .s and ELF files for inspection.",
+        help="Optional directory path to preserve the generated .s and ELF files (single-run mode).",
     )
     p.add_argument(
         "--compact",
@@ -198,30 +256,107 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        gprs: Dict[str, int] = {}
-        xmms: Dict[str, Tuple[int, int]] = {}
-        ymms: Dict[str, Tuple[int, int, int, int]] = {}
-
-        if args.seed is not None:
-            gprs, xmms, ymms = generate_seeded_state(
-                args.seed,
-                seed_avx=args.seed_avx,
-                scratch_reg=args.scratch_reg,
-            )
+        base_gprs: Dict[str, int] = {}
+        base_xmms: Dict[str, Tuple[int, int]] = {}
+        base_ymms: Dict[str, Tuple[int, int, int, int]] = {}
 
         for k, v in _parse_kv(args.reg, "--reg"):
-            gprs[k.lower()] = parse_u64(v)
+            base_gprs[k.lower()] = parse_u64(v)
         for k, v in _parse_kv(args.xmm, "--xmm"):
-            xmms[k.lower()] = parse_u128(v)
+            base_xmms[k.lower()] = parse_u128(v)
         for k, v in _parse_kv(args.ymm, "--ymm"):
-            ymms[k.lower()] = parse_u256(v)
+            base_ymms[k.lower()] = parse_u256(v)
 
         mxcsr = int(args.mxcsr, 0) if args.mxcsr is not None else None
         extra_env = dict(_parse_kv(args.env, "--env"))
         raw_bytes = parse_hex_bytes(args.hex_bytes) if args.hex_bytes is not None else None
+        seeds_list = parse_seeds_spec(args.seeds) if args.seeds is not None else None
     except ValueError as exc:
         _emit_json({"status": "error", "error": f"Invalid argument: {exc}"}, args.compact)
         return 2
+
+    mentions_ymm = bool(args.asm and YMM_MENTION_RE.search(args.asm))
+    effective_seed_avx = bool(args.seed_avx or mentions_ymm or base_ymms)
+    capture_state = bool(args.compare_native)
+    capture_avx = bool(args.capture_avx or (capture_state and effective_seed_avx))
+
+    config = RunConfig(
+        arch=args.arch,
+        box64_bin=args.box64,
+        qemu_bin=args.qemu,
+        use_qemu=not args.no_qemu,
+        sysroot=args.sysroot,
+        qemu_cpu=args.qemu_cpu,
+        avx=args.avx,
+        strongmem=args.strongmem,
+        fastnan=args.fastnan,
+        fastround=args.fastround,
+        safeflags=args.safeflags,
+        x87double=args.x87double,
+        full_range=args.full_range,
+        compare_native=args.compare_native,
+        ignore_mxcsr_flags=args.ignore_mxcsr_flags,
+        extra_env=extra_env,
+        timeout_sec=args.timeout,
+    )
+
+    is_batch = bool(seeds_list is not None or args.fp_edges or args.rounding_modes)
+    if is_batch:
+        if args.seed is not None and seeds_list is None:
+            seeds_list = [args.seed]
+        cases = build_batch_cases(
+            seeds=seeds_list,
+            fp_edges=args.fp_edges,
+            fp_precision=args.fp_precision,
+            rounding_modes=args.rounding_modes,
+            seed_avx=effective_seed_avx,
+            base_gprs=base_gprs,
+            base_xmms=base_xmms,
+            base_ymms=base_ymms,
+            base_mxcsr=mxcsr,
+            scratch_reg=args.scratch_reg,
+        )
+        try:
+            batch_report = run_batch(
+                cases,
+                asm=args.asm,
+                hex_bytes=raw_bytes,
+                syntax=args.syntax,
+                scratch_reg=args.scratch_reg,
+                check_flags=not args.no_check_flags,
+                flags_reg=args.flags_reg,
+                capture_state=capture_state,
+                capture_avx=capture_avx,
+                config=config,
+                fail_fast=args.fail_fast,
+                include_raw=args.include_raw,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            _emit_json({"status": "error", "error": str(exc)}, args.compact)
+            return 2
+
+        _emit_json(batch_report, args.compact)
+        status = batch_report["status"]
+        if status == "pass":
+            return 0
+        if status == "fail":
+            return 1
+        return 2
+
+    # Single-run mode
+    gprs = dict(base_gprs)
+    xmms = dict(base_xmms)
+    ymms = dict(base_ymms)
+    if args.seed is not None:
+        sg, sx, sy = generate_seeded_state(
+            args.seed,
+            seed_avx=effective_seed_avx,
+            scratch_reg=args.scratch_reg,
+        )
+        sg.update(gprs)
+        sx.update(xmms)
+        sy.update(ymms)
+        gprs, xmms, ymms = sg, sx, sy
 
     def _run_in_dir(work_dir: Path) -> int:
         try:
@@ -237,28 +372,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 scratch_reg=args.scratch_reg,
                 check_flags=not args.no_check_flags,
                 flags_reg=args.flags_reg,
+                capture_state=capture_state,
+                capture_avx=capture_avx,
             )
         except (AssemblyError, ValueError, OSError) as exc:
             _emit_json({"status": "error", "error": str(exc)}, args.compact)
             return 2
-
-        config = RunConfig(
-            arch=args.arch,
-            box64_bin=args.box64,
-            qemu_bin=args.qemu,
-            use_qemu=not args.no_qemu,
-            sysroot=args.sysroot,
-            qemu_cpu=args.qemu_cpu,
-            avx=args.avx,
-            strongmem=args.strongmem,
-            fastnan=args.fastnan,
-            fastround=args.fastround,
-            safeflags=args.safeflags,
-            x87double=args.x87double,
-            full_range=args.full_range,
-            extra_env=extra_env,
-            timeout_sec=args.timeout,
-        )
 
         try:
             report = run_oracle(built, config, include_raw=args.include_raw)

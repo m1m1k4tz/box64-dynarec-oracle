@@ -42,7 +42,43 @@ Run directly from the repository:
   --box64 /path/to/arm64/box64 \
   --asm "mov qword ptr [rdi], rax; add qword ptr [rdi], rbx; mov rcx, qword ptr [rdi]" \
   --scratch-reg rdi --seed 7
+
+# Compare Box64 directly against native x86_64 silicon (catches shared Interpreter+DynaRec bugs)
+./scripts/agent_verify_inst.py \
+  --arch rv64 \
+  --box64 /path/to/rv64/box64 \
+  --asm "add rax, rbx" \
+  --reg rax=0x7fffffffffffffff --reg rbx=1 \
+  --compare-native
+
+# Multi-seed + IEEE-754 FP edge-case + all 4 MXCSR rounding modes batch sweep
+./scripts/agent_verify_inst.py \
+  --arch arm64 \
+  --box64 /path/to/arm64/box64 \
+  --asm "addps xmm0, xmm1" \
+  --fp-edges --fp-precision f32 --rounding-modes \
+  --compare-native --ignore-mxcsr-flags
+
+# Multi-seed AVX2/FMA sweep (auto-enables 256-bit YMM seeding & capture)
+./scripts/agent_verify_inst.py \
+  --arch arm64 \
+  --box64 /path/to/arm64/box64 \
+  --asm "vfmadd213ps ymm0, ymm1, ymm2" \
+  --seeds 5 --compare-native --ignore-mxcsr-flags
 ```
+
+### Batch Sweep & Native Ground-Truth Flags
+
+| Flag | Description |
+|---|---|
+| `--compare-native` | Runs the exact same ELF natively on an `x86_64` host and diffs final GPRs, `RFLAGS`, `MXCSR`, `XMM0`–`XMM15` (or `YMM0`–`YMM15`), and the 64-byte scratch window against Box64. |
+| `--capture-avx` | Force full 256-bit `YMM` snapshot capture in `--compare-native` (auto-enabled when `ymm*` or `--seed-avx` is used). |
+| `--ignore-mxcsr-flags` | Mask `MXCSR` sticky exception bits (`0`–`5`: `IE/DE/ZE/OE/UE/PE`) during `--compare-native` while still verifying rounding/control bits and exact register values. |
+| `--seeds SPEC` | Batch-run multiple deterministic PRNG seeds (`5` → `0..4`, `1,7,42`, or `10..15`). |
+| `--fp-edges` | Sweep curated IEEE-754 edge sets (`±0.0`, normals, subnormals, `FLT/DBL_MAX`, `±Inf`, `qNaN`/`sNaN`/payload NaN, and `±2^31`/`±2^63` integer conversion bounds). |
+| `--fp-precision {f32,f64,both}` | Select single-precision, double-precision, or both FP edge sets (default: `both`). |
+| `--rounding-modes` | Cross-product each case with all 4 IEEE-754 MXCSR rounding modes (`RNE=0x1f80`, `RDN=0x3f80`, `RUP=0x5f80`, `RTZ=0x7f80`). |
+| `--fail-fast` | Stop a batch sweep on the first failing or errored case. |
 
 Or install as a CLI package:
 
