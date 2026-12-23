@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "box64-dynarec-oracle"
+version = "0.1.0"
+description = "Single-command differential test oracle wrapping Box64's BOX64_DYNAREC_TEST and QEMU-user with structured JSON diffs and host disassembly."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Alexander Arnold" },
+]
+keywords = ["box64", "dynarec", "jit", "differential-testing", "arm64", "riscv64", "qemu"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Testing",
+]
+
+[project.scripts]
+box64-oracle = "box64_oracle.cli:main"
+agent-verify-inst = "box64_oracle.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
