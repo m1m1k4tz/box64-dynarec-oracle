@@ -83,6 +83,24 @@ class TestAssembler(unittest.TestCase):
             with self.assertRaises(AssemblyError):
                 build_test_elf(Path(td), asm="not_a_real_opcode eax, ebx")
 
+    def test_build_elf_m32_box32(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            built = build_test_elf(
+                Path(td),
+                asm="add eax, ebx; pushfd; pop ecx",
+                gprs={"eax": 0x1234, "rbx": 0x5678, "r12": 0x9999},
+                check_flags=True,
+                m32=True,
+            )
+            self.assertTrue(built.m32)
+            self.assertTrue(built.elf_path.is_file())
+            hdr = built.elf_path.read_bytes()[:20]
+            self.assertEqual(hdr[:4], b"\x7fELF")
+            self.assertEqual(hdr[4], 1)  # ELFCLASS32
+            self.assertEqual(int.from_bytes(hdr[18:20], "little"), 3)  # EM_386
+            self.assertEqual(built.flags_reg, "ebp")
+            self.assertIn(".code32", built.asm_source)
+
     def test_generate_source_rejects_bad_args(self) -> None:
         with self.assertRaises(ValueError):
             generate_assembly_source()

@@ -407,6 +407,22 @@ class TestRv64AbEndToEnd(unittest.TestCase):
         self.assertIn("host_disassembly", mm0)
         self.assertGreater(len(mm0["host_disassembly"]["host_instructions"]), 0)
 
+    def test_rv64_m32_box32_x87_and_flags(self) -> None:
+        """Live 32-bit Box32 (--m32) verification on RV64 with [BOX32] dump parsing."""
+        rc, data = self._run_oracle(
+            "--m32",
+            "--asm",
+            "fld1; fldpi; faddp st(1), st(0); fstp dword ptr [esp-4]",
+            "--nativeflags",
+            "0",
+            "--rv64-profile",
+            "vlen256_zfa",
+        )
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["status"], "pass")
+        self.assertTrue(data["initial_state"]["m32"])
+        self.assertGreater(len(data["snippet_host_disassembly"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

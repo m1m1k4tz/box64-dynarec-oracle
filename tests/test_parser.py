@@ -128,6 +128,21 @@ class TestParser(unittest.TestCase):
         self.assertEqual(m.memory_diffs[0].actual_bytes, "aa bb cc dd")
         self.assertEqual(m.memory_diffs[0].expected_bytes, "11 22 33 44")
 
+    def test_parse_box32_x86_dump(self) -> None:
+        sample = (
+            "[BOX32] New Instruction x86:0x8049006, native:0x10020107c\n"
+            "[BOX32] 0x8049006: D9 E8  FLD1\n"
+            "[BOX32] 0x10020107c: 2 emitted opcodes, inst=2, barrier=0 state=0\n"
+            "\t3ff00313\tADDI            t1, zero, 0x3ff(1023)\n"
+            "\tf2030453\tFMV.D.X         f8, t1\n"
+        )
+        dumped = parse_dynarec_dump(sample)
+        self.assertIn(0x8049006, dumped)
+        inst = dumped[0x8049006]
+        self.assertEqual(inst.x64_decode, "FLD1")
+        self.assertEqual(len(inst.host_instructions), 2)
+        self.assertEqual(inst.host_instructions[1].disasm, "FMV.D.X f8, t1")
+
 
 if __name__ == "__main__":
     unittest.main()
