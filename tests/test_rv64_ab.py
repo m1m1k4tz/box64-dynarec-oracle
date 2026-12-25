@@ -17,6 +17,7 @@ from box64_oracle.runner import RunConfig
 from box64_oracle.rv64 import (
     DEFAULT_RV64_AB_PROFILES,
     RV64_CPU_PROFILES,
+    RV64_VLEN128_AVX_HAZARDS,
     issue_3527_diagnostic_hint,
     parse_rv64_profiles_spec,
     resolve_rv64_profile,
@@ -38,6 +39,15 @@ class TestRv64ProfilesAndCosimUnit(unittest.TestCase):
 
         v256 = resolve_rv64_profile("vlen256")
         self.assertIn("zfa=false", v256.qemu_cpu)
+
+        v128_zvbb = resolve_rv64_profile("vlen128_zvbb")
+        self.assertEqual(v128_zvbb.vlen, 128)
+        self.assertIn("zvbb=true", v128_zvbb.qemu_cpu)
+        self.assertIn("zvbb", v128_zvbb.extensions)
+
+        v256_zvbb = resolve_rv64_profile("vlen256_zvbb")
+        self.assertEqual(v256_zvbb.vlen, 256)
+        self.assertIn("zvbb=true", v256_zvbb.qemu_cpu)
 
         full = resolve_rv64_profile("vlen256_full")
         self.assertIn("zicond=true", full.qemu_cpu)
@@ -63,6 +73,30 @@ class TestRv64ProfilesAndCosimUnit(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             resolve_rv64_profile("nonexistent")
+
+    def test_vlen128_avx_hazard_suite_definitions(self) -> None:
+        names = [c.name for c in RV64_VLEN128_AVX_HAZARDS]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertGreaterEqual(len(names), 12)
+        for required in (
+            "vunpckhps_128",
+            "vpunpckhbw_128",
+            "vpunpckhwd_128",
+            "vpunpckhdq_128",
+            "vpackuswb_128",
+            "vpackusdw_128",
+            "vhaddps_128",
+            "vhsubps_128",
+            "vphminposuw_128",
+            "vmpsadbw_128",
+            "vfmadd231ps_128",
+            "vdppd_128",
+        ):
+            self.assertIn(required, names)
+        for case in RV64_VLEN128_AVX_HAZARDS:
+            self.assertTrue(case.asm.strip())
+            self.assertTrue(case.hazard.strip())
+            self.assertIn("ymm0", case.ymms)
 
     def test_cosim_3527_verdict_and_hint(self) -> None:
         self.assertEqual(
@@ -536,6 +570,33 @@ class TestRv64AbEndToEnd(unittest.TestCase):
         self.assertEqual(data["status"], "pass")
         self.assertTrue(data["initial_state"]["m32"])
         self.assertEqual(data["native_comparison"]["status"], "pass")
+
+    def test_rv64_vlen128_avx_hazards_baseline_vlen256_zvbb(self) -> None:
+        """Verify all 12 curated VEX.128 VLEN=128 hazard cases pass on vlen256_zvbb vs native x86_64."""
+        for case in RV64_VLEN128_AVX_HAZARDS:
+            args = [
+                "--asm",
+                case.asm,
+                "--nativeflags",
+                "0",
+                "--compare-native",
+                "--ignore-mxcsr-flags",
+                "--rv64-profile",
+                "vlen256_zvbb",
+            ]
+            if case.requires_fastnan:
+                # BOX64_DYNAREC_TEST forces FASTNAN=0 in Box64; use --no-dynarec-test
+                # with --compare-native so the FASTNAN=1 RVV vector emitter executes.
+                args.extend(["--fastnan", "1", "--no-dynarec-test"])
+            for reg_name, (q0, q1, q2, q3) in case.ymms.items():
+                args.extend(["--ymm", f"{reg_name}=0x{q3:016x}_{q2:016x}_{q1:016x}_{q0:016x}"])
+            with self.subTest(case=case.name):
+                rc, data = self._run_oracle(*args)
+                self.assertEqual(rc, 0, data)
+                self.assertEqual(data["status"], "pass", data)
+                self.assertEqual(data["native_comparison"]["status"], "pass", data)
+                metrics = data.get("codegen_metrics") or {}
+                self.assertGreater(metrics.get("rvv_inst_count", 0), 0, data)
 
 
 if __name__ == "__main__":

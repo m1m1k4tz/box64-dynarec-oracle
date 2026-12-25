@@ -192,6 +192,35 @@ class TestParser(unittest.TestCase):
         self.assertEqual(metrics["snippet_expansion_ratio"], 4.8)
         self.assertAlmostEqual(metrics["expansion_ratio"], round(244 / 24, 3))
 
+    def test_parse_cache_transform_and_emu_zero_stores(self) -> None:
+        sample = (
+            "[BOX64] New Instruction x64:0x1000012f6, native:0x2aaaac0105dc\n"
+            "[BOX64] 0x1000012f6: 7F E0  JG ib\n"
+            "[BOX64] 0x2aaaac0105dc: 8 emitted opcodes, inst=13, barrier=0\n"
+            "\t03cedc63\tBGE             t4, t3, 0x38(56)\n"
+            "\t00000013\tNOP\n"
+            "[BOX64] \tCache Transform ---- ninst=13 -> 7\n"
+            "\t0c0cb023\tSD              zero, emu_s9, 0xc0(192)\n"
+            "\t0c0cb423\tSD              zero, emu_s9, 0xc8(200)\n"
+            "\t0f0c8313\tADDI            t1, emu_s9, 0xf0(240)\n"
+            "\t020369a7\tVSE32.V         v19, t1, none, 1\n"
+            "[BOX64] \t---- Cache Transform\n"
+            "\tc0087057\tVSETIVLI        zero, 16, e8, m1, tu, mu\n"
+            "\tf75ff06f\tJAL             zero, -140\n"
+        )
+        dumped = parse_dynarec_dump(sample)
+        inst = dumped[0x1000012F6]
+        self.assertEqual(inst.cache_transform_count, 1)
+        self.assertEqual(inst.cache_transform_inst_count, 4)
+        self.assertEqual(inst.to_dict()["cache_transform_inst_count"], 4)
+
+        summary = summarize_host_disassembly([inst])
+        self.assertEqual(summary["host_inst_count"], 8)
+        self.assertEqual(summary["cache_transform_count"], 1)
+        self.assertEqual(summary["cache_transform_inst_count"], 4)
+        self.assertEqual(summary["emu_zero_store_count"], 2)
+        self.assertEqual(summary["vsetvli_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
