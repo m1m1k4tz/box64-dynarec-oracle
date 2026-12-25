@@ -36,6 +36,13 @@ class TestRv64ProfilesAndCosimUnit(unittest.TestCase):
         self.assertEqual(p.vlen, 256)
         self.assertIn("zfa", p.extensions)
 
+        v256 = resolve_rv64_profile("vlen256")
+        self.assertIn("zfa=false", v256.qemu_cpu)
+
+        full = resolve_rv64_profile("vlen256_full")
+        self.assertIn("zicond=true", full.qemu_cpu)
+        self.assertIn("zvkned=true", full.qemu_cpu)
+
         zacas = resolve_rv64_profile("vlen256_zfa_zacas")
         self.assertIn("zacas=true", zacas.qemu_cpu)
 
@@ -120,12 +127,27 @@ class TestRv64ProfilesAndCosimUnit(unittest.TestCase):
         self.assertIn("zacas", entries[1]["skip_reason"])
 
 
+def _extract_host_ops(report: dict) -> set[str]:
+    """Extract emitted RV64 mnemonic tokens from a single-run or batch report."""
+    ops: set[str] = set()
+    for inst in report.get("snippet_host_disassembly") or []:
+        for hi in inst.get("host_instructions") or []:
+            disasm = str(hi.get("disasm", "")).strip()
+            if disasm:
+                ops.add(disasm.split()[0])
+    return ops
+
+
+def _has_qemu_riscv64() -> bool:
+    return bool(shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static"))
+
+
+@unittest.skipUnless(
+    bool(RV64_BOX64) and Path(RV64_BOX64 or "").is_file() and _has_qemu_riscv64(),
+    "Set BOX64_RV64_BIN and install qemu-riscv64 to run RV64 A/B E2E tests",
+)
 class TestRv64AbEndToEnd(unittest.TestCase):
-    @unittest.skipUnless(
-        RV64_BOX64 and Path(RV64_BOX64).is_file() and shutil.which("qemu-riscv64"),
-        "Set BOX64_RV64_BIN and install qemu-riscv64 to run RV64 A/B E2E tests",
-    )
-    def test_rv64_profile_matrix_and_cosim_3527(self) -> None:
+    def _run_oracle(self, *extra_args: str) -> tuple[int, dict]:
         proc = subprocess.run(
             [
                 sys.executable,
@@ -134,54 +156,256 @@ class TestRv64AbEndToEnd(unittest.TestCase):
                 "rv64",
                 "--box64",
                 RV64_BOX64,
-                "--asm",
-                "addps xmm0, xmm1",
-                "--seed",
-                "42",
-                "--rv64-profiles",
-                "vlen128,vlen256_zfa,vlen256_zfa_zacas",
-                "--nativeflags",
-                "0",
-                "--compare-native",
-                "--ignore-mxcsr-flags",
+                "--compact",
+                *extra_args,
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        data = json.loads(proc.stdout)
+        self.assertTrue(proc.stdout.strip(), proc.stderr)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def test_rv64_profile_matrix_and_cosim_3527(self) -> None:
+        rc, data = self._run_oracle(
+            "--asm",
+            "addps xmm0, xmm1",
+            "--seed",
+            "42",
+            "--rv64-profiles",
+            "vlen128,vlen256_zfa,vlen256_zfa_zacas",
+            "--nativeflags",
+            "0",
+            "--compare-native",
+            "--ignore-mxcsr-flags",
+        )
+        self.assertEqual(rc, 0, data)
         self.assertEqual(data["mode"], "ab_harness")
         self.assertEqual(data["status"], "pass")
         self.assertGreaterEqual(data["passed"], 2)
 
-        # Also exercise --cosim-3527 on a flag-setting instruction
-        proc_3527 = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "--arch",
-                "rv64",
-                "--box64",
-                RV64_BOX64,
-                "--asm",
-                "add rax, rbx; adc rcx, rdx",
-                "--seed",
-                "7",
-                "--rv64-profile",
-                "vlen256_zfa",
-                "--cosim-3527",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+        rc_3527, d3527 = self._run_oracle(
+            "--asm",
+            "add rax, rbx; adc rcx, rdx",
+            "--seed",
+            "7",
+            "--rv64-profile",
+            "vlen256_zfa",
+            "--cosim-3527",
         )
-        self.assertEqual(proc_3527.returncode, 0, proc_3527.stdout + proc_3527.stderr)
-        d3527 = json.loads(proc_3527.stdout)
+        self.assertEqual(rc_3527, 0, d3527)
         self.assertEqual(d3527["mode"], "ab_harness")
         self.assertTrue(d3527["cosim_3527"])
         verdict = d3527["entries"][0]["cosim_3527"]["verdict"]
         self.assertIn(verdict, ("spill_nf_registers_fixed", "spill_nf_registers_bug_present"))
+
+    def test_rv64_rvv_avx2_fma_sweep(self) -> None:
+        """RVV 256-bit AVX2/FMA sweep across scalar, vlen128, vlen256 with RVV op assertions."""
+        # (asm, expected_vlen256_ops, requires_vlen256_for_dynarec)
+        cases = [
+            ("vfmadd213ps ymm0, ymm1, ymm2", {"VSETVLI", "VFMADD.VV"}, True),
+            ("vpshufb ymm0, ymm1, ymm2", {"VSETVLI", "VRGATHER.VV"}, False),
+            ("vperm2i128 ymm0, ymm1, ymm2, 0x21", {"VSETVLI", "VSLIDEDOWN.VI"}, False),
+        ]
+        for asm, expected_rvv_ops, requires_vlen256 in cases:
+            with self.subTest(asm=asm):
+                rc, data = self._run_oracle(
+                    "--asm",
+                    asm,
+                    "--seeds",
+                    "5",
+                    "--seed-avx",
+                    "--rv64-profiles",
+                    "scalar,vlen128,vlen256",
+                    "--nativeflags",
+                    "0",
+                    "--compare-native",
+                    "--ignore-mxcsr-flags",
+                )
+                by_prof = {e["profile"]: e for e in data["entries"]}
+                self.assertEqual(by_prof["vlen256"]["status"], "pass", by_prof["vlen256"])
+                v256_ops = _extract_host_ops(by_prof["vlen256"]["a_report"])
+                for op in expected_rvv_ops:
+                    self.assertIn(op, v256_ops, f"Expected {op} in vlen256 ops for {asm}: {sorted(v256_ops)}")
+
+                for prof in ("scalar", "vlen128"):
+                    rep = by_prof[prof]["a_report"]
+                    self.assertEqual(rep["native_failures"], 0, rep)
+                    if not requires_vlen256:
+                        self.assertEqual(by_prof[prof]["status"], "pass", by_prof[prof])
+                    else:
+                        # On VLEN<256 / scalar, Box64 RV64 falls back to interpreter for YMM FMA
+                        # while still matching native x86_64 bit-for-bit across all 5 seeds.
+                        self.assertEqual(rep["dynarec_failures"], 0, rep)
+                        for case_row in rep["cases"]:
+                            self.assertEqual(case_row["native_status"], "pass")
+                            self.assertEqual(case_row["native_diff_count"], 0)
+                if not requires_vlen256:
+                    self.assertEqual(rc, 0, data)
+
+    def test_rv64_zfa_fp_edges_and_rounding_modes(self) -> None:
+        """Zfa IEEE-754 rounding & NaN/Inf edge-case matrix comparing vlen256 vs vlen256_zfa."""
+        # (asm, fp_precision, expect_zfa_smaller, extra_flags)
+        zfa_cases = [
+            ("roundss xmm0, xmm1, 0", "f32", True, ()),
+            ("roundsd xmm0, xmm1, 0", "f64", True, ()),
+            ("roundps xmm0, xmm1, 0", "f32", False, ()),
+            ("minss xmm0, xmm1", "f32", False, ()),
+            ("maxsd xmm0, xmm1", "f64", False, ()),
+            ("cvttsd2si rax, xmm0", "f64", False, ("--no-dynarec-test", "--fastround", "0")),
+        ]
+        for asm, prec, expect_zfa_smaller, extra in zfa_cases:
+            with self.subTest(asm=asm):
+                rc, data = self._run_oracle(
+                    "--asm",
+                    asm,
+                    "--fp-edges",
+                    "--fp-precision",
+                    prec,
+                    "--rounding-modes",
+                    "--rv64-profiles",
+                    "vlen256,vlen256_zfa",
+                    "--nativeflags",
+                    "0",
+                    "--compare-native",
+                    "--ignore-mxcsr-flags",
+                    *extra,
+                )
+                self.assertEqual(rc, 0, data)
+                self.assertEqual(data["status"], "pass")
+                by_prof = {e["profile"]: e for e in data["entries"]}
+                self.assertEqual(by_prof["vlen256"]["status"], "pass")
+                self.assertEqual(by_prof["vlen256_zfa"]["status"], "pass")
+                if expect_zfa_smaller:
+                    self.assertIsNotNone(by_prof["vlen256_zfa"]["a_host_inst_count"])
+                    self.assertIsNotNone(by_prof["vlen256"]["a_host_inst_count"])
+                    self.assertLess(
+                        by_prof["vlen256_zfa"]["a_host_inst_count"],
+                        by_prof["vlen256"]["a_host_inst_count"],
+                        f"Expected Zfa FROUND emission to reduce host instructions for {asm}",
+                    )
+
+    def test_rv64_cosim_3527_nativeflags_chain(self) -> None:
+        """Multi-instruction nativeflags producer/consumer chain under --cosim-3527."""
+        rc, data = self._run_oracle(
+            "--asm",
+            "cmp rax, rbx; sub rcx, rdx; setg r8b; cmovl r9, r10; sbb r11, r12",
+            "--seed",
+            "7",
+            "--rv64-profile",
+            "vlen256_zfa",
+            "--cosim-3527",
+        )
+        self.assertEqual(rc, 0, data)
+        cosim = data["entries"][0]["cosim_3527"]
+        self.assertIn(
+            cosim["verdict"],
+            ("spill_nf_registers_fixed", "spill_nf_registers_bug_present"),
+        )
+        self.assertEqual(cosim["nf0_dynarec_test"]["status"], "pass")
+        self.assertEqual(cosim["nf1_native_compare"]["status"], "pass")
+
+    def test_rv64_bitmanip_zicond_zvkned_disassembly(self) -> None:
+        """Bitmanip (Zba/Zbb/Zbc/Zbs), Zicond, and Zvkned (AES) native equivalence + op assertions."""
+        cases = [
+            ("popcnt rax, rbx", {"CPOP"}),
+            ("tzcnt rax, rbx", {"CTZ"}),
+            ("lzcnt rax, rbx", {"CLZ"}),
+            ("bswap rax", {"REV8"}),
+            ("cmp rcx, rdx; cmovne rax, rbx", {"CZERO.EQZ", "CZERO.NEZ"}),
+            ("aesenc xmm0, xmm1", {"VAESEM.VV"}),
+            ("vaesenc xmm0, xmm1, xmm2", {"VAESEM.VV"}),
+        ]
+        for asm, expected_ops in cases:
+            with self.subTest(asm=asm):
+                rc, data = self._run_oracle(
+                    "--asm",
+                    asm,
+                    "--seed",
+                    "13",
+                    "--rv64-profile",
+                    "vlen256_full",
+                    "--nativeflags",
+                    "0",
+                    "--compare-native",
+                )
+                self.assertEqual(rc, 0, data)
+                self.assertEqual(data["status"], "pass")
+                self.assertEqual(data["native_comparison"]["status"], "pass")
+                ops = _extract_host_ops(data)
+                for op in expected_ops:
+                    self.assertIn(op, ops, f"Expected {op} in vlen256_full ops for {asm}: {sorted(ops)}")
+
+    def test_rv64_lock_atomics_zacas_and_strongmem(self) -> None:
+        """LOCK atomics across vlen256_zfa vs vlen256_zfa_zacas and --strongmem 0/1/2."""
+        atomic_cases = [
+            "lock cmpxchg qword ptr [rdi], rbx",
+            "lock xadd qword ptr [rdi], rax",
+            "lock cmpxchg16b xmmword ptr [rdi]",
+        ]
+        for asm in atomic_cases:
+            with self.subTest(asm=asm):
+                rc, data = self._run_oracle(
+                    "--asm",
+                    asm,
+                    "--scratch-reg",
+                    "rdi",
+                    "--seed",
+                    "11",
+                    "--rv64-profiles",
+                    "vlen256_zfa,vlen256_zfa_zacas",
+                    "--nativeflags",
+                    "0",
+                    "--compare-native",
+                )
+                self.assertEqual(rc, 0, data)
+                self.assertEqual(data["status"], "pass")
+                by_prof = {e["profile"]: e for e in data["entries"]}
+                self.assertEqual(by_prof["vlen256_zfa"]["status"], "pass")
+                self.assertIn(by_prof["vlen256_zfa_zacas"]["status"], ("pass", "skipped"))
+
+        for sm in ("0", "1", "2"):
+            with self.subTest(strongmem=sm):
+                rc, data = self._run_oracle(
+                    "--asm",
+                    "lock cmpxchg qword ptr [rdi], rbx",
+                    "--scratch-reg",
+                    "rdi",
+                    "--seed",
+                    "11",
+                    "--rv64-profile",
+                    "vlen256_zfa",
+                    "--strongmem",
+                    sm,
+                    "--nativeflags",
+                    "0",
+                    "--compare-native",
+                )
+                self.assertEqual(rc, 0, data)
+                self.assertEqual(data["status"], "pass")
+
+    def test_rv64_fastround_negative_regression(self) -> None:
+        """Intentional failure regression test on RV64 (cvtsd2si on qNaN with fastround=2)."""
+        rc, data = self._run_oracle(
+            "--asm",
+            "cvtsd2si rax, xmm0",
+            "--xmm",
+            "xmm0=0x0000000000000000_7ff8000000000000",
+            "--fastround",
+            "2",
+            "--fastnan",
+            "1",
+            "--nativeflags",
+            "0",
+            "--rv64-profile",
+            "vlen256_zfa",
+        )
+        self.assertEqual(rc, 1, data)
+        self.assertEqual(data["status"], "fail")
+        self.assertGreaterEqual(data["mismatch_count"], 1)
+        mm0 = data["mismatches"][0]
+        self.assertIn("host_disassembly", mm0)
+        self.assertGreater(len(mm0["host_disassembly"]["host_instructions"]), 0)
 
 
 if __name__ == "__main__":
