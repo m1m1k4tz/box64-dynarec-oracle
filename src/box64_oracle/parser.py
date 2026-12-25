@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 PREFIX_RE = re.compile(r"^\[BOX(?:64|32)\]\s*")
@@ -18,6 +18,10 @@ X64_DECODE_RE = re.compile(
 )
 EMITTED_META_RE = re.compile(
     r"^0x([0-9a-fA-F]+):\s+(\d+)\s+emitted opcodes,\s+inst=(\d+)(.*)$"
+)
+EMITTING_BLOCK_RE = re.compile(
+    r"^(?:\d+\|)?Emitting\s+(\d+)\s+bytes\s+for\s+(\d+)\s+(x64|x86)\s+bytes\s*"
+    r"\(native=(\d+),\s*table64=(\d+),\s*instsize=(\d+),\s*arch=(\d+),\s*callrets=(\d+),\s*entry=(0x[0-9a-fA-F]+|\(nil\))\)"
 )
 HOST_INST_RE = re.compile(r"^\t([0-9a-fA-F]{4,8})\t(.+)$")
 
@@ -72,6 +76,32 @@ class DumpedInstruction:
             "emitted_count": self.emitted_count,
             "inst_index": self.inst_index,
             "host_instructions": [h.to_dict() for h in self.host_instructions],
+        }
+
+
+@dataclasses.dataclass
+class EmittedBlockMetrics:
+    total_bytes: int
+    x86_bytes: int
+    mode: str
+    native_bytes: int
+    table64_bytes: int
+    instsize_bytes: int
+    arch_bytes: int
+    callrets_bytes: int
+    entry: str
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "total_bytes": self.total_bytes,
+            "x86_bytes": self.x86_bytes,
+            "mode": self.mode,
+            "native_bytes": self.native_bytes,
+            "table64_bytes": self.table64_bytes,
+            "instsize_bytes": self.instsize_bytes,
+            "arch_bytes": self.arch_bytes,
+            "callrets_bytes": self.callrets_bytes,
+            "entry": self.entry,
         }
 
 
@@ -354,3 +384,156 @@ def parse_test_mismatches(
         mismatches.append(event)
 
     return mismatches
+
+
+_BRANCH_EXACT = frozenset({
+    # RV64 branches / jumps / calls / compressed
+    "BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU",
+    "BEQZ", "BNEZ", "BLEZ", "BGEZ", "BLTZ", "BGTZ",
+    "BGT", "BLE", "BGTU", "BLEU",
+    "J", "JR", "JAL", "JALR", "RET",
+    "C.J", "C.JR", "C.JAL", "C.JALR", "C.BEQZ", "C.BNEZ",
+    # ARM64 / LA64 branches / calls
+    "B", "BL", "BR", "BLR", "CBZ", "CBNZ", "TBZ", "TBNZ",
+    "BLT", "BGE", "JIRL",
+})
+
+_FENCE_EXACT = frozenset({
+    "FENCE", "FENCE.I", "FENCE.TSO",
+    "DMB", "DSB", "ISB",
+    "DBAR", "IBAR",
+})
+
+_MEM_EXACT = frozenset({
+    # RV64 scalar / FP / compressed loads & stores & LR/SC
+    "LB", "LH", "LW", "LD", "LBU", "LHU", "LWU",
+    "SB", "SH", "SW", "SD",
+    "FLH", "FLW", "FLD", "FSH", "FSW", "FSD",
+    "C.LW", "C.LD", "C.SW", "C.SD", "C.FLW", "C.FLD", "C.FSW", "C.FSD",
+    "C.LWSP", "C.LDSP", "C.SWSP", "C.SDSP",
+    "LR.W", "LR.D", "SC.W", "SC.D",
+    # LA64 common loads & stores
+    "LD.B", "LD.H", "LD.W", "LD.D", "LD.BU", "LD.HU", "LD.WU",
+    "ST.B", "ST.H", "ST.W", "ST.D",
+    "FLD.S", "FLD.D", "FST.S", "FST.D",
+})
+
+_MEM_PREFIXES = (
+    # RV64 atomics & RVV vector loads/stores (avoid matching VSETVLI via 'VSE')
+    "AMO", "AMOCAS",
+    "VLE8", "VLE16", "VLE32", "VLE64",
+    "VSE8", "VSE16", "VSE32", "VSE64",
+    "VLSE", "VSSE", "VLUXEI", "VSUXEI",
+    "VLOXEI", "VSOXEI", "VLM.", "VSM.", "VL1R", "VS1R", "VL2R", "VS2R",
+    "VL4R", "VS4R", "VL8R", "VS8R",
+    # ARM64 loads/stores/atomics
+    "LDR", "STR", "LDP", "STP", "LDUR", "STUR",
+    "LDXR", "STXR", "LDAXR", "STLXR", "LDAR", "STLR",
+    "CAS", "LDADD", "SWP", "LD1", "ST1", "LD2", "ST2", "LD3", "ST3", "LD4", "ST4",
+)
+
+
+def parse_emitted_blocks(output: str) -> List[EmittedBlockMetrics]:
+    """Parse Box64 BOX64_DYNAREC_DUMP / BOX64_DYNAREC_LOG 'Emitting ...' block headers."""
+    blocks: List[EmittedBlockMetrics] = []
+    for raw_line in output.splitlines():
+        stripped = _strip_prefix(raw_line).strip()
+        m = EMITTING_BLOCK_RE.match(stripped)
+        if not m:
+            continue
+        blocks.append(
+            EmittedBlockMetrics(
+                total_bytes=int(m.group(1)),
+                x86_bytes=int(m.group(2)),
+                mode=m.group(3),
+                native_bytes=int(m.group(4)),
+                table64_bytes=int(m.group(5)),
+                instsize_bytes=int(m.group(6)),
+                arch_bytes=int(m.group(7)),
+                callrets_bytes=int(m.group(8)),
+                entry=m.group(9),
+            )
+        )
+    return blocks
+
+
+def summarize_host_disassembly(dumped_insts: Sequence[DumpedInstruction]) -> Dict[str, int]:
+    """Classify host instructions emitted for a snippet into codegen optimization counters."""
+    host_inst_count = 0
+    vsetvli_count = 0
+    rvv_inst_count = 0
+    branch_count = 0
+    fence_count = 0
+    mem_op_count = 0
+    snippet_native_bytes = 0
+    snippet_x86_bytes = 0
+
+    for inst in dumped_insts:
+        if inst.x64_bytes:
+            snippet_x86_bytes += len(inst.x64_bytes.split())
+        for h in inst.host_instructions:
+            host_inst_count += 1
+            enc = h.encoding.strip()
+            if enc and len(enc) % 2 == 0:
+                snippet_native_bytes += len(enc) // 2
+            parts = h.disasm.strip().split()
+            if not parts:
+                continue
+            mnem = parts[0].upper().rstrip(",")
+            if mnem in ("VSETVLI", "VSETIVLI", "VSETVL"):
+                vsetvli_count += 1
+            if mnem.startswith("V"):
+                rvv_inst_count += 1
+            if mnem in _BRANCH_EXACT or mnem.startswith("B."):
+                branch_count += 1
+            if mnem in _FENCE_EXACT:
+                fence_count += 1
+            if mnem in _MEM_EXACT or mnem.startswith(_MEM_PREFIXES):
+                mem_op_count += 1
+
+    return {
+        "x64_inst_count": len(dumped_insts),
+        "host_inst_count": host_inst_count,
+        "vsetvli_count": vsetvli_count,
+        "rvv_inst_count": rvv_inst_count,
+        "branch_count": branch_count,
+        "fence_count": fence_count,
+        "mem_op_count": mem_op_count,
+        "snippet_native_bytes": snippet_native_bytes,
+        "snippet_x86_bytes": snippet_x86_bytes,
+    }
+
+
+def compute_codegen_metrics(
+    snippet_dumped: Sequence[DumpedInstruction],
+    emitted_blocks: Optional[Sequence[EmittedBlockMetrics]] = None,
+) -> Dict[str, object]:
+    """Combine snippet host disassembly counters with Box64 block-emission byte metrics."""
+    summary: Dict[str, object] = dict(summarize_host_disassembly(snippet_dumped))
+    snip_x86 = int(summary["snippet_x86_bytes"])  # type: ignore[arg-type]
+    snip_nat = int(summary["snippet_native_bytes"])  # type: ignore[arg-type]
+    summary["snippet_expansion_ratio"] = (
+        round(snip_nat / snip_x86, 3) if snip_x86 > 0 else None
+    )
+
+    blocks = list(emitted_blocks) if emitted_blocks else []
+    block_native = sum(b.native_bytes for b in blocks)
+    block_x86 = sum(b.x86_bytes for b in blocks)
+    block_table64 = sum(b.table64_bytes for b in blocks)
+    block_callrets = sum(b.callrets_bytes for b in blocks)
+    block_total = sum(b.total_bytes for b in blocks)
+    summary.update(
+        {
+            "block_count": len(blocks),
+            "native_bytes": block_native,
+            "x86_bytes": block_x86,
+            "table64_bytes": block_table64,
+            "callrets_bytes": block_callrets,
+            "total_emitted_bytes": block_total,
+            "expansion_ratio": (
+                round(block_native / block_x86, 3) if block_x86 > 0 else None
+            ),
+        }
+    )
+    return summary
+

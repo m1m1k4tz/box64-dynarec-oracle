@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .assembler import BuiltElf
-from .parser import DumpedInstruction, MismatchEvent, parse_dynarec_dump, parse_test_mismatches
+from .parser import (
+    DumpedInstruction,
+    MismatchEvent,
+    compute_codegen_metrics,
+    parse_dynarec_dump,
+    parse_emitted_blocks,
+    parse_test_mismatches,
+)
 from .rv64 import issue_3527_diagnostic_hint, resolve_rv64_profile
 from .state import CapturedState, check_native_x86_64_support, diff_states, parse_state_snapshot
 
@@ -95,6 +102,7 @@ class OracleReport:
     cosim_3527_hint: Optional[str] = None
     interpreter_fallback: bool = False
     box64_state: Optional[CapturedState] = None
+    codegen_metrics: Optional[Dict[str, object]] = None
     raw_output: Optional[str] = None
 
     def to_dict(self) -> Dict[str, object]:
@@ -114,6 +122,8 @@ class OracleReport:
             "command": self.command,
             "box64_env": self.box64_env,
         }
+        if self.codegen_metrics is not None:
+            out["codegen_metrics"] = self.codegen_metrics
         if self.interpreter_fallback:
             out["interpreter_fallback"] = True
         if self.native_comparison is not None:
@@ -174,11 +184,72 @@ def resolve_qemu_and_sysroot(
     return qemu_bin, sysroot
 
 
+def run_native_snapshot(
+    built: BuiltElf,
+    *,
+    timeout_sec: float = 30.0,
+    state_path: Optional[Path] = None,
+) -> Tuple[Optional[CapturedState], Optional[Dict[str, object]]]:
+    """Execute the test ELF natively on x86_64 once and return (CapturedState, None) or (None, status_dict)."""
+    if not built.capture_state:
+        return None, {
+            "status": "skipped",
+            "reason": "ELF was built without capture_state=True",
+            "diffs": [],
+        }
+    ok_host, skip_reason = check_native_x86_64_support(require_avx=built.capture_avx)
+    if not ok_host:
+        return None, {
+            "status": "skipped",
+            "reason": skip_reason,
+            "diffs": [],
+        }
+
+    native_state_path = state_path or (built.elf_path.parent / "native_state.bin")
+    native_state_path.unlink(missing_ok=True)
+    try:
+        nproc = subprocess.run(
+            [str(built.elf_path), str(native_state_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if nproc.returncode != 0:
+            return None, {
+                "status": "error",
+                "reason": f"Native x86_64 execution exited with status {nproc.returncode}",
+                "exit_code": nproc.returncode,
+                "diffs": [],
+            }
+        if not native_state_path.is_file():
+            return None, {
+                "status": "error",
+                "reason": "State snapshot missing (native=False)",
+                "diffs": [],
+            }
+        return parse_state_snapshot(native_state_path.read_bytes()), None
+    except subprocess.TimeoutExpired:
+        return None, {
+            "status": "error",
+            "reason": f"Native x86_64 execution timed out after {timeout_sec}s",
+            "diffs": [],
+        }
+    except (OSError, ValueError) as exc:
+        return None, {
+            "status": "error",
+            "reason": str(exc),
+            "diffs": [],
+        }
+
+
 def run_oracle(
     built: BuiltElf,
     config: RunConfig,
     *,
     include_raw: bool = False,
+    state_suffix: str = "",
+    native_state_override: Optional[Tuple[Optional[CapturedState], Optional[Dict[str, object]]]] = None,
 ) -> OracleReport:
     """Execute the compiled test ELF under Box64 and parse results into an OracleReport."""
     effective_qemu_cpu = config.qemu_cpu
@@ -229,11 +300,12 @@ def run_oracle(
         box64_env["BOX64_DYNAREC_NOHOSTEXT"] = config.nohostext
     box64_env.update(config.extra_env)
 
-    box64_state_path = built.elf_path.parent / "box64_state.bin"
-    native_state_path = built.elf_path.parent / "native_state.bin"
+    box64_state_path = built.elf_path.parent / f"box64_state{state_suffix}.bin"
+    native_state_path = built.elf_path.parent / f"native_state{state_suffix}.bin"
     if built.capture_state:
         box64_state_path.unlink(missing_ok=True)
-        native_state_path.unlink(missing_ok=True)
+        if native_state_override is None:
+            native_state_path.unlink(missing_ok=True)
 
     cmd: List[str] = []
     if qemu_bin:
@@ -292,6 +364,7 @@ def run_oracle(
 
     combined = proc.stdout or ""
     dumped = parse_dynarec_dump(combined)
+    emitted_blocks = parse_emitted_blocks(combined)
     mismatches = parse_test_mismatches(
         combined,
         dumped,
@@ -307,6 +380,7 @@ def run_oracle(
         for addr, inst in sorted(dumped.items())
         if built.test_start <= addr < built.snippet_end
     ]
+    codegen_metrics = compute_codegen_metrics(snippet_dumped, emitted_blocks)
 
     box64_state: Optional[CapturedState] = None
     if built.capture_state and box64_state_path.is_file():
@@ -318,73 +392,41 @@ def run_oracle(
     native_comparison: Optional[Dict[str, object]] = None
     native_failed = False
     if config.compare_native:
-        if not built.capture_state:
+        if native_state_override is not None:
+            native_st, native_err = native_state_override
+        else:
+            native_st, native_err = run_native_snapshot(
+                built,
+                timeout_sec=config.timeout_sec,
+                state_path=native_state_path,
+            )
+
+        if native_err is not None:
+            native_comparison = dict(native_err)
+        elif native_st is None or box64_state is None:
             native_comparison = {
-                "status": "skipped",
-                "reason": "ELF was built without capture_state=True",
+                "status": "error",
+                "reason": (
+                    "State snapshot missing "
+                    f"(native={native_st is not None}, box64={box64_state is not None})"
+                ),
                 "diffs": [],
             }
         else:
-            ok_host, skip_reason = check_native_x86_64_support(require_avx=built.capture_avx)
-            if not ok_host:
-                native_comparison = {
-                    "status": "skipped",
-                    "reason": skip_reason,
-                    "diffs": [],
-                }
-            else:
-                try:
-                    nproc = subprocess.run(
-                        [str(built.elf_path), str(native_state_path)],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        timeout=config.timeout_sec,
-                        check=False,
-                    )
-                    if nproc.returncode != 0:
-                        native_comparison = {
-                            "status": "error",
-                            "reason": f"Native x86_64 execution exited with status {nproc.returncode}",
-                            "exit_code": nproc.returncode,
-                            "diffs": [],
-                        }
-                    elif not native_state_path.is_file() or box64_state is None:
-                        native_comparison = {
-                            "status": "error",
-                            "reason": (
-                                "State snapshot missing "
-                                f"(native={native_state_path.is_file()}, box64={box64_state is not None})"
-                            ),
-                            "diffs": [],
-                        }
-                    else:
-                        native_st = parse_state_snapshot(native_state_path.read_bytes())
-                        ndiffs = diff_states(
-                            native_st,
-                            box64_state,
-                            compare_scratch=built.scratch_reg is not None,
-                            check_flags=built.flags_reg is not None,
-                            flags_reg=built.flags_reg,
-                            ignore_mxcsr_flags=config.ignore_mxcsr_flags,
-                        )
-                        native_failed = len(ndiffs) > 0
-                        native_comparison = {
-                            "status": "fail" if native_failed else "pass",
-                            "diff_count": len(ndiffs),
-                            "diffs": ndiffs,
-                        }
-                except subprocess.TimeoutExpired:
-                    native_comparison = {
-                        "status": "error",
-                        "reason": f"Native x86_64 execution timed out after {config.timeout_sec}s",
-                        "diffs": [],
-                    }
-                except (OSError, ValueError) as exc:
-                    native_comparison = {
-                        "status": "error",
-                        "reason": str(exc),
-                        "diffs": [],
-                    }
+            ndiffs = diff_states(
+                native_st,
+                box64_state,
+                compare_scratch=built.scratch_reg is not None,
+                check_flags=built.flags_reg is not None,
+                flags_reg=built.flags_reg,
+                ignore_mxcsr_flags=config.ignore_mxcsr_flags,
+            )
+            native_failed = len(ndiffs) > 0
+            native_comparison = {
+                "status": "fail" if native_failed else "pass",
+                "diff_count": len(ndiffs),
+                "diffs": ndiffs,
+            }
 
     interpreter_fallback = not snippet_dumped
     error: Optional[str] = None
@@ -429,5 +471,6 @@ def run_oracle(
         cosim_3527_hint=hint_3527,
         interpreter_fallback=interpreter_fallback,
         box64_state=box64_state,
+        codegen_metrics=codegen_metrics,
         raw_output=combined if include_raw else None,
     )
