@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import json
 import shutil
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .assembler import AssemblyError, build_test_elf, generate_seeded_state, parse_hex_bytes
-from .runner import OracleReport, RunConfig, run_oracle
+from .runner import OracleReport, RunConfig, run_native_snapshot, run_oracle
 from .state import diff_states, get_host_cpu_flags
 
 
@@ -403,6 +404,14 @@ def _classify_gap_run(rep: OracleReport) -> str:
     return "error"
 
 
+_AB_DELTA_TO_COUNT_KEY: Dict[str, str] = {
+    "newly_emitted_pass_in_b": "newly_emitted_pass_in_b",
+    "regression": "regressions",
+    "fixed": "fixes",
+    "state_diverged": "state_diverged",
+}
+
+
 def fuzz_opcode_gaps(
     gaps: Sequence[Dict[str, object]],
     config_a: RunConfig,
@@ -411,6 +420,7 @@ def fuzz_opcode_gaps(
     seeds: Sequence[int] = (1,),
     fail_fast: bool = False,
     include_raw: bool = False,
+    jobs: int = 1,
 ) -> Dict[str, object]:
     """Fuzz all synthesizable opcode gaps from box64-opcode-matrix (optionally A/B vs config_b)."""
     cfg_a = dataclasses.replace(
@@ -447,25 +457,35 @@ def fuzz_opcode_gaps(
     results: List[Dict[str, object]] = []
     failures: List[Dict[str, object]] = []
 
+    rank = {
+        "dynarec_pass": 0,
+        "interpreter_fallback_pass": 1,
+        "unsupported_profile": 2,
+        "interpreter_fallback_fail": 3,
+        "dynarec_fail": 4,
+        "error": 5,
+    }
+
     with tempfile.TemporaryDirectory(prefix="box64-oracle-gapfuzz-") as td:
         base_dir = Path(td)
-        stop = False
-        for gidx, gap in enumerate(gaps):
-            if stop:
-                break
+
+        def _fuzz_one_gap(
+            gidx: int, gap: Dict[str, object]
+        ) -> Tuple[str, Optional[str], Dict[str, object], List[Dict[str, object]]]:
             probe = resolve_gap_probe(gap)
             if probe.skip_reason is not None:
-                counts["skipped"] += 1
-                results.append(
+                return (
+                    "skipped",
+                    None,
                     {
                         "key": probe.key,
                         "mnemonic": gap.get("mnemonic"),
                         "instruction": gap.get("instruction"),
                         "classification": "skipped",
                         "skip_reason": probe.skip_reason,
-                    }
+                    },
+                    [],
                 )
-                continue
 
             raw_bytes = parse_hex_bytes(probe.hex_bytes) if probe.hex_bytes else None
             probe_allows_native = (
@@ -493,6 +513,7 @@ def fuzz_opcode_gaps(
             gap_emitted_b = False
             gap_error: Optional[str] = None
             gap_ab_delta: Optional[str] = None
+            local_failures: List[Dict[str, object]] = []
 
             for seed in seeds:
                 cdir = base_dir / f"g{gidx:03d}_s{seed}"
@@ -527,28 +548,44 @@ def fuzz_opcode_gaps(
                     gap_error = str(exc)
                     break
 
-                rep_a = run_oracle(built, eff_cfg_a, include_raw=include_raw)
+                # Cache native x86_64 snapshot once per (gap, seed) when comparing both A and B.
+                native_override = None
+                if (
+                    capture_state
+                    and eff_cfg_b is not None
+                    and (eff_cfg_a.compare_native or eff_cfg_b.compare_native)
+                ):
+                    native_override = run_native_snapshot(
+                        built,
+                        timeout_sec=eff_cfg_a.timeout_sec,
+                        state_path=cdir / "native_state_cached.bin",
+                    )
+
+                rep_a = run_oracle(
+                    built,
+                    eff_cfg_a,
+                    include_raw=include_raw,
+                    state_suffix="_a",
+                    native_state_override=native_override if eff_cfg_a.compare_native else None,
+                )
                 cls_a = _classify_gap_run(rep_a)
                 gap_seeds_ran += 1
                 if not rep_a.interpreter_fallback and rep_a.snippet_host_disassembly:
                     gap_emitted_a = True
 
-                # Rank worst outcome across seeds
-                rank = {
-                    "dynarec_pass": 0,
-                    "interpreter_fallback_pass": 1,
-                    "unsupported_profile": 2,
-                    "interpreter_fallback_fail": 3,
-                    "dynarec_fail": 4,
-                    "error": 5,
-                }
                 if rank.get(cls_a, 5) >= rank.get(gap_worst, 0):
                     gap_worst = cls_a
                     if rep_a.error:
                         gap_error = rep_a.error
 
                 if eff_cfg_b is not None:
-                    rep_b = run_oracle(built, eff_cfg_b, include_raw=include_raw)
+                    rep_b = run_oracle(
+                        built,
+                        eff_cfg_b,
+                        include_raw=include_raw,
+                        state_suffix="_b",
+                        native_state_override=native_override if eff_cfg_b.compare_native else None,
+                    )
                     cls_b = _classify_gap_run(rep_b)
                     if not rep_b.interpreter_fallback and rep_b.snippet_host_disassembly:
                         gap_emitted_b = True
@@ -573,22 +610,21 @@ def fuzz_opcode_gaps(
                     elif st_diffs:
                         gap_ab_delta = "state_diverged"
 
-                if cls_a in ("dynarec_fail", "interpreter_fallback_fail", "error"):
-                    failures.append(
+                if cls_a in ("dynarec_fail", "interpreter_fallback_fail", "error") or gap_ab_delta in (
+                    "regression",
+                    "state_diverged",
+                ):
+                    local_failures.append(
                         {
                             "key": probe.key,
                             "seed": seed,
                             "classification": cls_a,
+                            "ab_delta": gap_ab_delta,
                             "report": rep_a.to_dict(),
                         }
                     )
                     if fail_fast:
-                        stop = True
                         break
-
-            counts[gap_worst] = counts.get(gap_worst, 0) + 1
-            if gap_ab_delta and gap_ab_delta in ab_counts:
-                ab_counts[gap_ab_delta] += 1
 
             entry: Dict[str, object] = {
                 "key": probe.key,
@@ -603,7 +639,30 @@ def fuzz_opcode_gaps(
                 entry["ab_delta"] = gap_ab_delta or "unchanged"
             if gap_error:
                 entry["error"] = gap_error
+            return gap_worst, gap_ab_delta, entry, local_failures
+
+        effective_jobs = 1 if fail_fast else max(1, min(jobs, len(gaps) or 1))
+        if effective_jobs == 1:
+            outcomes = []
+            for gidx, gap in enumerate(gaps):
+                outcome = _fuzz_one_gap(gidx, gap)
+                outcomes.append(outcome)
+                if fail_fast and outcome[3]:
+                    break
+        else:
+            with ThreadPoolExecutor(max_workers=effective_jobs) as pool:
+                outcomes = list(
+                    pool.map(lambda arg: _fuzz_one_gap(arg[0], arg[1]), enumerate(gaps))
+                )
+
+        for gap_worst, gap_ab_delta, entry, local_failures in outcomes:
+            counts[gap_worst] = counts.get(gap_worst, 0) + 1
+            if gap_ab_delta:
+                count_key = _AB_DELTA_TO_COUNT_KEY.get(gap_ab_delta)
+                if count_key and count_key in ab_counts:
+                    ab_counts[count_key] += 1
             results.append(entry)
+            failures.extend(local_failures)
 
     has_fail = (
         counts["dynarec_fail"] > 0

@@ -141,6 +141,57 @@ class TestOpcodeGapFuzzer(unittest.TestCase):
         self.assertEqual(frep["summary"]["skipped"], 1)
         self.assertEqual(frep["ab_summary"]["newly_emitted_pass_in_b"], 1)
 
+    def test_fuzz_opcode_gaps_ab_counts_regressions_and_fixes_and_parallel_jobs(self) -> None:
+        def _fake_report(*, status: str) -> OracleReport:
+            return OracleReport(
+                status=status,
+                arch="rv64",
+                exit_code=0 if status == "pass" else 1,
+                error=None if status == "pass" else "mismatch",
+                x64_disassembly=["nop"],
+                test_range="0x401000-0x401004",
+                initial_state={},
+                snippet_host_disassembly=[
+                    DumpedInstruction(
+                        x64_addr=0x401000,
+                        native_addr=0x1000,
+                        host_instructions=[HostInstruction("00000013", "NOP")],
+                    )
+                ],
+                mismatches=[],
+                command=["qemu-riscv64", "box64", "test"],
+                box64_env={},
+                interpreter_fallback=False,
+            )
+
+        # First gap regresses (A pass -> B fail), second gap is fixed (A fail -> B pass).
+        def _oracle(built, cfg: RunConfig, **_kw) -> OracleReport:
+            is_vrcpss = "vrcpss" in built.asm_source
+            if is_vrcpss:
+                return _fake_report(status="pass" if cfg.box64_bin == "/tmp/a" else "fail")
+            return _fake_report(status="fail" if cfg.box64_bin == "/tmp/a" else "pass")
+
+        with mock.patch("box64_oracle.fuzzer.run_oracle", side_effect=_oracle):
+            frep = fuzz_opcode_gaps(
+                [
+                    {"key": "VEX_0xF3_0x0F_0x53", "mnemonic": "VRCPSS"},
+                    {"key": "VEX_0xF3_0x0F_0x52", "mnemonic": "VRSQRTSS"},
+                ],
+                RunConfig(arch="rv64", box64_bin="/tmp/a"),
+                config_b=RunConfig(arch="rv64", box64_bin="/tmp/b"),
+                seeds=[1],
+                jobs=2,
+            )
+        self.assertEqual(frep["status"], "fail")
+        self.assertEqual(frep["ab_summary"]["regressions"], 1)
+        self.assertEqual(frep["ab_summary"]["fixes"], 1)
+        self.assertEqual(
+            [e["key"] for e in frep["results"]],
+            ["VEX_0xF3_0x0F_0x53", "VEX_0xF3_0x0F_0x52"],
+        )
+        self.assertEqual(frep["results"][0]["ab_delta"], "regression")
+        self.assertEqual(frep["results"][1]["ab_delta"], "fixed")
+
     @unittest.skipUnless(
         RV64_BOX64
         and Path(RV64_BOX64).is_file()
