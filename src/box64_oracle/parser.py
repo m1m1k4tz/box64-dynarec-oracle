@@ -24,6 +24,9 @@ EMITTING_BLOCK_RE = re.compile(
     r"\(native=(\d+),\s*table64=(\d+),\s*instsize=(\d+),\s*arch=(\d+),\s*callrets=(\d+),\s*entry=(0x[0-9a-fA-F]+|\(nil\))\)"
 )
 HOST_INST_RE = re.compile(r"^\t([0-9a-fA-F]{4,8})\t(.+)$")
+CACHE_TRANSFORM_START_RE = re.compile(r"^\s*Cache Transform\s*-+")
+CACHE_TRANSFORM_END_RE = re.compile(r"^\s*-+\s*Cache Transform\s*$")
+EMU_ZERO_STORE_RE = re.compile(r"^(?:SD|SW)\s+(?:zero|x0)\s*,\s*emu_", re.IGNORECASE)
 
 BANNER_RE = re.compile(
     r"^Warning,\s+difference between (x64|x86) Interpreter and Dynarec in 0x([0-9a-fA-F]+)\s*\((.*)\)\s*$"
@@ -66,9 +69,11 @@ class DumpedInstruction:
     inst_index: Optional[int] = None
     metadata: str = ""
     host_instructions: List[HostInstruction] = dataclasses.field(default_factory=list)
+    cache_transform_count: int = 0
+    cache_transform_inst_count: int = 0
 
     def to_dict(self) -> Dict[str, object]:
-        return {
+        out: Dict[str, object] = {
             "x64_addr": f"0x{self.x64_addr:x}",
             "native_addr": f"0x{self.native_addr:x}",
             "x64_bytes": self.x64_bytes,
@@ -77,6 +82,10 @@ class DumpedInstruction:
             "inst_index": self.inst_index,
             "host_instructions": [h.to_dict() for h in self.host_instructions],
         }
+        if self.cache_transform_count:
+            out["cache_transform_count"] = self.cache_transform_count
+            out["cache_transform_inst_count"] = self.cache_transform_inst_count
+        return out
 
 
 @dataclasses.dataclass
@@ -186,6 +195,7 @@ def parse_dynarec_dump(output: str) -> Dict[int, DumpedInstruction]:
     dumped: Dict[int, DumpedInstruction] = {}
     current: Optional[DumpedInstruction] = None
     seen_meta = False
+    in_cache_transform = False
 
     for raw_line in output.splitlines():
         stripped = _strip_prefix(raw_line)
@@ -197,6 +207,7 @@ def parse_dynarec_dump(output: str) -> Dict[int, DumpedInstruction]:
             current = DumpedInstruction(x64_addr=x64_addr, native_addr=native_addr)
             dumped[x64_addr] = current
             seen_meta = False
+            in_cache_transform = False
             continue
 
         if current is None:
@@ -214,11 +225,19 @@ def parse_dynarec_dump(output: str) -> Dict[int, DumpedInstruction]:
             current.inst_index = int(m_meta.group(3))
             current.metadata = m_meta.group(4).strip()
             seen_meta = True
+            in_cache_transform = False
             continue
 
         # Only record host instructions emitted for this x64 opcode (after the metadata line),
         # skipping block-entry test hook instructions emitted before the x64 decode header.
         if seen_meta:
+            if CACHE_TRANSFORM_START_RE.match(stripped):
+                current.cache_transform_count += 1
+                in_cache_transform = True
+                continue
+            if CACHE_TRANSFORM_END_RE.match(stripped):
+                in_cache_transform = False
+                continue
             m_host = HOST_INST_RE.match(raw_line)
             if m_host:
                 current.host_instructions.append(
@@ -227,9 +246,12 @@ def parse_dynarec_dump(output: str) -> Dict[int, DumpedInstruction]:
                         disasm=" ".join(m_host.group(2).split()),
                     )
                 )
+                if in_cache_transform:
+                    current.cache_transform_inst_count += 1
             elif stripped.startswith("Stopping block") or "Emitting " in stripped:
                 current = None
                 seen_meta = False
+                in_cache_transform = False
 
     return dumped
 
@@ -465,10 +487,15 @@ def summarize_host_disassembly(dumped_insts: Sequence[DumpedInstruction]) -> Dic
     branch_count = 0
     fence_count = 0
     mem_op_count = 0
+    cache_transform_count = 0
+    cache_transform_inst_count = 0
+    emu_zero_store_count = 0
     snippet_native_bytes = 0
     snippet_x86_bytes = 0
 
     for inst in dumped_insts:
+        cache_transform_count += inst.cache_transform_count
+        cache_transform_inst_count += inst.cache_transform_inst_count
         if inst.x64_bytes:
             snippet_x86_bytes += len(inst.x64_bytes.split())
         for h in inst.host_instructions:
@@ -476,7 +503,10 @@ def summarize_host_disassembly(dumped_insts: Sequence[DumpedInstruction]) -> Dic
             enc = h.encoding.strip()
             if enc and len(enc) % 2 == 0:
                 snippet_native_bytes += len(enc) // 2
-            parts = h.disasm.strip().split()
+            disasm_stripped = h.disasm.strip()
+            if EMU_ZERO_STORE_RE.match(disasm_stripped):
+                emu_zero_store_count += 1
+            parts = disasm_stripped.split()
             if not parts:
                 continue
             mnem = parts[0].upper().rstrip(",")
@@ -499,6 +529,9 @@ def summarize_host_disassembly(dumped_insts: Sequence[DumpedInstruction]) -> Dic
         "branch_count": branch_count,
         "fence_count": fence_count,
         "mem_op_count": mem_op_count,
+        "cache_transform_count": cache_transform_count,
+        "cache_transform_inst_count": cache_transform_inst_count,
+        "emu_zero_store_count": emu_zero_store_count,
         "snippet_native_bytes": snippet_native_bytes,
         "snippet_x86_bytes": snippet_x86_bytes,
     }

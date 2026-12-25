@@ -28,6 +28,8 @@ CODEGEN_DELTA_KEYS: Tuple[str, ...] = (
     "branch_count",
     "fence_count",
     "mem_op_count",
+    "cache_transform_inst_count",
+    "emu_zero_store_count",
     "snippet_native_bytes",
     "native_bytes",
     "table64_bytes",
