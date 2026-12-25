@@ -237,6 +237,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="In batch mode, stop after the first failing or errored case.",
     )
+    p.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="Number of parallel worker threads for batch and A/B profile sweeps (default: min(4, cpu_count)).",
+    )
 
     # EFLAGS verification
     p.add_argument(
@@ -380,6 +387,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         extra_env = dict(_parse_kv(args.env, "--env"))
         raw_bytes = parse_hex_bytes(args.hex_bytes) if args.hex_bytes is not None else None
         seeds_list = parse_seeds_spec(args.seeds) if args.seeds is not None else None
+        if args.jobs < 1:
+            raise ValueError(f"--jobs must be >= 1, got {args.jobs}")
         rv64_profiles = (
             parse_rv64_profiles_spec(args.rv64_profiles)
             if args.rv64_profiles is not None
@@ -531,6 +540,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             batch_cases=batch_cases,
             fail_fast=args.fail_fast,
             include_raw=args.include_raw,
+            jobs=args.jobs,
         )
         _emit_json(ab_report, args.compact)
         status = ab_report["status"]
@@ -557,6 +567,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 config=config,
                 fail_fast=args.fail_fast,
                 include_raw=args.include_raw,
+                jobs=args.jobs,
             )
         except (FileNotFoundError, ValueError) as exc:
             _emit_json({"status": "error", "error": str(exc)}, args.compact)
