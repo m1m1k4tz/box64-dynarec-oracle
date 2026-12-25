@@ -156,6 +156,7 @@ def _generate_assembly_source_32(
     scratch_reg: Optional[str],
     check_flags: bool,
     flags_reg: str,
+    capture_state: bool = False,
 ) -> Tuple[str, Dict[str, object]]:
     """Generate 32-bit i386 GNU assembler (.s) source for Box32 testing."""
     norm_gprs: Dict[str, int] = {}
@@ -186,12 +187,17 @@ def _generate_assembly_source_32(
     if check_flags and flags_reg_l not in GPR32_NAMES:
         raise ValueError(f"Unsupported 32-bit flags capture register: {flags_reg!r}")
 
+    effective_mxcsr = mxcsr if mxcsr is not None else (0x1F80 if capture_state else None)
+
     rodata: List[str] = [".section .rodata", ".align 16"]
     init_code: List[str] = []
 
-    if mxcsr is not None:
+    if capture_state:
+        init_code.append("    mov DWORD PTR [__oracle_saved_esp], esp")
+
+    if effective_mxcsr is not None:
         rodata.append("__oracle_mxcsr:")
-        rodata.append(f"    .long 0x{mxcsr & 0xFFFFFFFF:08x}")
+        rodata.append(f"    .long 0x{effective_mxcsr & 0xFFFFFFFF:08x}")
         init_code.append("    ldmxcsr DWORD PTR [__oracle_mxcsr]")
 
     for reg, (lo, hi) in sorted(xmms.items()):
@@ -212,6 +218,8 @@ def _generate_assembly_source_32(
             continue
         if reg in norm_gprs:
             init_code.append(f"    mov {reg}, 0x{norm_gprs[reg]:08x}")
+        elif capture_state:
+            init_code.append(f"    xor {reg}, {reg}")
 
     if scratch_reg_l:
         init_code.append(f"    lea {scratch_reg_l}, [__oracle_scratch + 2048]")
@@ -229,14 +237,27 @@ def _generate_assembly_source_32(
         if syntax == "att":
             body.append(".intel_syntax noprefix")
 
-    out: List[str] = [
-        ".code32",
-        ".intel_syntax noprefix",
-        *rodata,
+    bss_lines: List[str] = [
         ".bss",
         ".align 64",
         "__oracle_scratch:",
         "    .skip 4096",
+    ]
+    if capture_state:
+        bss_lines.extend([
+            ".align 32",
+            "__oracle_state:",
+            "    .skip 736",
+            ".align 4",
+            "__oracle_saved_esp:",
+            "    .skip 4",
+        ])
+
+    out: List[str] = [
+        ".code32",
+        ".intel_syntax noprefix",
+        *rodata,
+        *bss_lines,
         ".text",
         ".globl _start",
         ".globl __oracle_test_start",
@@ -258,7 +279,53 @@ def _generate_assembly_source_32(
             f"    pop {flags_reg_l}",
         ])
     out.extend([
+        "    nop",
         "__oracle_test_end:",
+    ])
+
+    if capture_state:
+        meta_flags = 2 if scratch_reg_l else 0
+        # Save 32-bit GPRs into low 32-bit half of GPR_NAMES[0..6] slots (high 32 bits remain 0).
+        for idx, reg in enumerate(GPR32_NAMES):
+            out.append(f"    mov DWORD PTR [__oracle_state + {idx * 8}], {reg}")
+        out.extend([
+            "    pushfd",
+            "    pop eax",
+            "    mov DWORD PTR [__oracle_state + 120], eax",
+            "    stmxcsr DWORD PTR [__oracle_state + 128]",
+            f"    mov DWORD PTR [__oracle_state + 132], {meta_flags}",
+        ])
+        for i in range(8):
+            off = 160 + i * 32
+            out.append(f"    movdqu XMMWORD PTR [__oracle_state + {off}], xmm{i}")
+        for d in range(16):
+            out.append(f"    mov eax, DWORD PTR [__oracle_scratch + {2048 + d * 4}]")
+            out.append(f"    mov DWORD PTR [__oracle_state + {672 + d * 4}], eax")
+        # Write 736-byte snapshot via i386 int 0x80 (open=5, write=4, close=6) when argv[1] is passed.
+        out.extend([
+            "    mov esp, DWORD PTR [__oracle_saved_esp]",
+            "    cmp DWORD PTR [esp], 2",
+            "    jl __oracle_exit",
+            "    mov eax, 5",
+            "    mov ebx, DWORD PTR [esp + 8]",
+            "    mov ecx, 0x241",
+            "    mov edx, 0x1a4",
+            "    int 0x80",
+            "    test eax, eax",
+            "    js __oracle_exit",
+            "    mov esi, eax",
+            "    mov eax, 4",
+            "    mov ebx, esi",
+            "    lea ecx, [__oracle_state]",
+            "    mov edx, 736",
+            "    int 0x80",
+            "    mov eax, 6",
+            "    mov ebx, esi",
+            "    int 0x80",
+            "__oracle_exit:",
+        ])
+
+    out.extend([
         "    mov eax, 252",
         "    xor ebx, ebx",
         "    int 0x80",
@@ -274,11 +341,11 @@ def _generate_assembly_source_32(
             if int(k[3:]) < 8
         },
         "ymms": {},
-        "mxcsr": f"0x{mxcsr & 0xFFFFFFFF:08x}" if mxcsr is not None else None,
+        "mxcsr": f"0x{effective_mxcsr & 0xFFFFFFFF:08x}" if effective_mxcsr is not None else None,
         "scratch_reg": scratch_reg_l,
         "check_flags": check_flags,
         "flags_reg": flags_reg_l if check_flags else None,
-        "capture_state": False,
+        "capture_state": capture_state,
         "capture_avx": False,
     }
     return "\n".join(out), initial_state
@@ -317,6 +384,7 @@ def generate_assembly_source(
             scratch_reg=scratch_reg,
             check_flags=check_flags,
             flags_reg=flags_reg,
+            capture_state=capture_state,
         )
 
     gprs = {k.lower(): v for k, v in (gprs or {}).items()}
@@ -609,7 +677,7 @@ def build_test_elf(
     linker_bin: str = "ld",
 ) -> BuiltElf:
     """Assemble and link a minimal static x86_64 (or i386 with m32=True) ELF in work_dir."""
-    eff_capture_state = capture_state and not m32
+    eff_capture_state = bool(capture_state)
     eff_capture_avx = capture_avx and not m32
     asm_source, initial_state = generate_assembly_source(
         asm=asm,

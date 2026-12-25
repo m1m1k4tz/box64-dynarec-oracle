@@ -81,6 +81,17 @@ def _fmt_u256(q0: int, q1: int, q2: int, q3: int) -> str:
     return f"{q3:016x}-{q2:016x}-{q1:016x}-{q0:016x}"
 
 
+_GPR32_TO_64: Dict[str, str] = {
+    "eax": "rax",
+    "ebx": "rbx",
+    "ecx": "rcx",
+    "edx": "rdx",
+    "esi": "rsi",
+    "edi": "rdi",
+    "ebp": "rbp",
+}
+
+
 def diff_states(
     expected: CapturedState,
     actual: CapturedState,
@@ -90,9 +101,12 @@ def diff_states(
     flags_reg: Optional[str] = None,
     ignore_mxcsr_flags: bool = False,
 ) -> List[Dict[str, object]]:
-    """Diff native x86_64 state (expected) against Box64 state (actual)."""
+    """Diff native x86/x86_64 state (expected) against Box64 state (actual)."""
     diffs: List[Dict[str, object]] = []
-    skip_reg = flags_reg.lower() if (check_flags and flags_reg) else None
+    skip_reg = None
+    if check_flags and flags_reg:
+        fl = flags_reg.lower()
+        skip_reg = _GPR32_TO_64.get(fl, fl)
 
     for reg in GPR_NAMES:
         if reg == skip_reg:

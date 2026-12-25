@@ -282,8 +282,8 @@ def run_ab_harness(
         list(rv64_profiles) if rv64_profiles else [None]
     )
 
-    effective_capture_state = (capture_state or cosim_3527) and not m32
-    effective_capture_avx = capture_avx and not m32
+    effective_capture_state = bool(capture_state or cosim_3527)
+    effective_capture_avx = bool(capture_avx) and not m32
     need_native = effective_capture_state and (base_config.compare_native or cosim_3527)
     effective_jobs = max(1, jobs)
 

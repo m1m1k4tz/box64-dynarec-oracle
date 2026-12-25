@@ -400,7 +400,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     mentions_ymm = bool(args.asm and YMM_MENTION_RE.search(args.asm))
     effective_seed_avx = bool(args.seed_avx or mentions_ymm or base_ymms) and not args.m32
-    capture_state = bool(args.compare_native or args.cosim_3527) and not args.m32
+    capture_state = bool(args.compare_native or args.cosim_3527)
     capture_avx = bool(args.capture_avx or (capture_state and effective_seed_avx)) and not args.m32
 
     config = RunConfig(
@@ -421,7 +421,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         nohostext=args.nohostext,
         dynarec_test=not args.no_dynarec_test,
         full_range=args.full_range,
-        compare_native=args.compare_native and not args.m32,
+        compare_native=args.compare_native,
         ignore_mxcsr_flags=args.ignore_mxcsr_flags,
         extra_env=extra_env,
         timeout_sec=args.timeout,
@@ -472,6 +472,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 seeds=fuzz_seeds,
                 fail_fast=args.fail_fast,
                 include_raw=args.include_raw,
+                jobs=args.jobs,
             )
         except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             _emit_json({"status": "error", "error": str(exc)}, args.compact)
