@@ -126,6 +126,88 @@ class TestRv64ProfilesAndCosimUnit(unittest.TestCase):
         self.assertEqual(entries[1]["status"], "skipped")
         self.assertIn("zacas", entries[1]["skip_reason"])
 
+    def test_ab_harness_codegen_deltas_and_build_once_cache(self) -> None:
+        cfg = RunConfig(arch="rv64", box64_bin="/fake/box64_a", qemu_bin="/fake/qemu-riscv64")
+        profiles = parse_rv64_profiles_spec("vlen128,vlen256")
+
+        def fake_run(run_cfg: RunConfig, **kwargs):
+            # Verify ELF was prebuilt once and reused across profiles and A/B binaries.
+            self.assertIsNotNone(kwargs.get("prebuilt_single"))
+            if run_cfg.box64_bin == "/fake/box64_a":
+                return {
+                    "status": "pass",
+                    "mismatch_count": 0,
+                    "snippet_host_disassembly": [{"host_instructions": [{"disasm": "a"}] * 6}],
+                    "codegen_metrics": {
+                        "host_inst_count": 6,
+                        "vsetvli_count": 2,
+                        "rvv_inst_count": 4,
+                        "branch_count": 1,
+                        "fence_count": 1,
+                        "mem_op_count": 2,
+                        "snippet_native_bytes": 24,
+                        "native_bytes": 120,
+                        "table64_bytes": 16,
+                        "callrets_bytes": 0,
+                    },
+                }
+            return {
+                "status": "pass",
+                "mismatch_count": 0,
+                "snippet_host_disassembly": [{"host_instructions": [{"disasm": "a"}] * 4}],
+                "codegen_metrics": {
+                    "host_inst_count": 4,
+                    "vsetvli_count": 1,
+                    "rvv_inst_count": 3,
+                    "branch_count": 0,
+                    "fence_count": 1,
+                    "mem_op_count": 2,
+                    "snippet_native_bytes": 16,
+                    "native_bytes": 96,
+                    "table64_bytes": 8,
+                    "callrets_bytes": 0,
+                },
+            }
+
+        with (
+            mock.patch("box64_oracle.ab.resolve_qemu_and_sysroot", return_value=("/fake/qemu-riscv64", None)),
+            mock.patch("box64_oracle.ab.probe_qemu_cpu_support", return_value=(True, None)),
+            mock.patch("box64_oracle.ab.build_test_elf", wraps=__import__("box64_oracle.assembler", fromlist=["build_test_elf"]).build_test_elf) as mock_build,
+            mock.patch("box64_oracle.ab._run_single_or_batch", side_effect=fake_run),
+        ):
+            res = run_ab_harness(
+                cfg,
+                box64_b="/fake/box64_b",
+                rv64_profiles=profiles,
+                asm_snippet="add rax, rbx",
+                jobs=2,
+            )
+
+        self.assertEqual(mock_build.call_count, 1)
+        self.assertEqual(res["status"], "pass")
+        self.assertEqual(res["passed"], 2)
+        entries = res["entries"]
+        self.assertEqual([e["profile"] for e in entries], ["vlen128", "vlen256"])
+        for entry in entries:
+            self.assertEqual(entry["emitted_inst_delta"], -2)
+            self.assertEqual(entry["a_codegen_metrics"]["vsetvli_count"], 2)
+            self.assertEqual(entry["b_codegen_metrics"]["vsetvli_count"], 1)
+            self.assertEqual(
+                entry["codegen_deltas"],
+                {
+                    "host_inst_count": -2,
+                    "vsetvli_count": -1,
+                    "rvv_inst_count": -1,
+                    "branch_count": -1,
+                    "fence_count": 0,
+                    "mem_op_count": 0,
+                    "snippet_native_bytes": -8,
+                    "native_bytes": -24,
+                    "table64_bytes": -8,
+                    "callrets_bytes": 0,
+                },
+            )
+
 
 def _extract_host_ops(report: dict) -> set[str]:
     """Extract emitted RV64 mnemonic tokens from a single-run or batch report."""

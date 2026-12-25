@@ -6,9 +6,12 @@ from __future__ import annotations
 import unittest
 
 from box64_oracle.parser import (
+    compute_codegen_metrics,
     decode_eflags_diff,
     parse_dynarec_dump,
+    parse_emitted_blocks,
     parse_test_mismatches,
+    summarize_host_disassembly,
 )
 
 SAMPLE_ARM64_OUTPUT = """\
@@ -142,6 +145,52 @@ class TestParser(unittest.TestCase):
         self.assertEqual(inst.x64_decode, "FLD1")
         self.assertEqual(len(inst.host_instructions), 2)
         self.assertEqual(inst.host_instructions[1].disasm, "FMV.D.X f8, t1")
+
+    def test_parse_emitted_blocks_and_codegen_metrics(self) -> None:
+        sample = (
+            "[BOX64] 0001|Emitting 256 bytes for 16 x64 bytes "
+            "(native=180, table64=16, instsize=24, arch=12, callrets=8, entry=0x2aaaabfe0000)\n"
+            "[BOX64] New Instruction x64:0x401000, native:0x2aaaabfe0040\n"
+            "[BOX64] 0x401000: C4 E2 75 A8 C2  VFMADD213PS Gx, Vx, Ex\n"
+            "[BOX64] 0x2aaaabfe0040: 6 emitted opcodes, inst=1, barrier=0\n"
+            "\tc1007057\tVSETVLI zero, zero, e32, m1, ta, ma\n"
+            "\t02056087\tVLE32.V v1, (a0)\n"
+            "\tba209057\tVFMACC.VV v0, v1, v2\n"
+            "\t0330000f\tFENCE rw, rw\n"
+            "\t00050463\tBEQ a0, zero, +8\n"
+            "\t02056027\tVSE32.V v0, (a0)\n"
+            "[BOX32] 0002|Emitting 96 bytes for 8 x86 bytes "
+            "(native=64, table64=8, instsize=8, arch=4, callrets=0, entry=0x100201000)\n"
+        )
+        blocks = parse_emitted_blocks(sample)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0].mode, "x64")
+        self.assertEqual(blocks[0].native_bytes, 180)
+        self.assertEqual(blocks[0].table64_bytes, 16)
+        self.assertEqual(blocks[0].callrets_bytes, 8)
+        self.assertEqual(blocks[1].mode, "x86")
+        self.assertEqual(blocks[1].x86_bytes, 8)
+
+        dumped = parse_dynarec_dump(sample)
+        snippet = [dumped[0x401000]]
+        summary = summarize_host_disassembly(snippet)
+        self.assertEqual(summary["host_inst_count"], 6)
+        self.assertEqual(summary["vsetvli_count"], 1)
+        self.assertEqual(summary["rvv_inst_count"], 4)
+        self.assertEqual(summary["branch_count"], 1)
+        self.assertEqual(summary["fence_count"], 1)
+        self.assertEqual(summary["mem_op_count"], 2)
+        self.assertEqual(summary["snippet_native_bytes"], 24)
+        self.assertEqual(summary["snippet_x86_bytes"], 5)
+
+        metrics = compute_codegen_metrics(snippet, blocks)
+        self.assertEqual(metrics["block_count"], 2)
+        self.assertEqual(metrics["native_bytes"], 244)
+        self.assertEqual(metrics["x86_bytes"], 24)
+        self.assertEqual(metrics["table64_bytes"], 24)
+        self.assertEqual(metrics["callrets_bytes"], 8)
+        self.assertEqual(metrics["snippet_expansion_ratio"], 4.8)
+        self.assertAlmostEqual(metrics["expansion_ratio"], round(244 / 24, 3))
 
 
 if __name__ == "__main__":
