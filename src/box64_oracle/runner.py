@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .assembler import BuiltElf
 from .parser import DumpedInstruction, MismatchEvent, parse_dynarec_dump, parse_test_mismatches
+from .rv64 import issue_3527_diagnostic_hint, resolve_rv64_profile
 from .state import check_native_x86_64_support, diff_states, parse_state_snapshot
 
 
@@ -59,12 +60,15 @@ class RunConfig:
     use_qemu: bool = True
     sysroot: Optional[str] = None
     qemu_cpu: Optional[str] = None
+    rv64_profile: Optional[str] = None
     avx: Optional[int] = 2
     strongmem: Optional[int] = None
     fastnan: Optional[int] = None
     fastround: Optional[int] = None
     safeflags: Optional[int] = None
     x87double: Optional[int] = None
+    nativeflags: Optional[int] = None
+    dynarec_test: bool = True
     full_range: bool = False
     compare_native: bool = False
     ignore_mxcsr_flags: bool = False
@@ -86,6 +90,7 @@ class OracleReport:
     command: List[str]
     box64_env: Dict[str, str]
     native_comparison: Optional[Dict[str, object]] = None
+    cosim_3527_hint: Optional[str] = None
     raw_output: Optional[str] = None
 
     def to_dict(self) -> Dict[str, object]:
@@ -107,6 +112,8 @@ class OracleReport:
         }
         if self.native_comparison is not None:
             out["native_comparison"] = self.native_comparison
+        if self.cosim_3527_hint is not None:
+            out["cosim_3527_hint"] = self.cosim_3527_hint
         if self.raw_output is not None:
             out["raw_output"] = self.raw_output
         return out
@@ -160,14 +167,21 @@ def run_oracle(
         config.arch, config.qemu_bin, config.sysroot, config.use_qemu
     )
 
-    test_range = (
-        "1" if config.full_range else f"0x{built.test_start:x}-0x{built.test_end:x}"
-    )
+    effective_qemu_cpu = config.qemu_cpu
+    if not effective_qemu_cpu and config.rv64_profile:
+        effective_qemu_cpu = resolve_rv64_profile(config.rv64_profile).qemu_cpu
+
+    if not config.dynarec_test:
+        test_range = "disabled"
+    elif config.full_range:
+        test_range = "1"
+    else:
+        test_range = f"0x{built.test_start:x}-0x{built.test_end:x}"
 
     box64_env: Dict[str, str] = {
         "BOX64_NOBANNER": "1",
         "BOX64_DYNAREC": "1",
-        "BOX64_DYNAREC_TEST": test_range,
+        "BOX64_DYNAREC_TEST": "0" if not config.dynarec_test else test_range,
         "BOX64_DYNAREC_DUMP": "1",
         "BOX64_DYNAREC_TEST_NODUMP": "1",
         "BOX64_DYNAREC_LOG": "0",
@@ -185,6 +199,8 @@ def run_oracle(
         box64_env["BOX64_DYNAREC_SAFEFLAGS"] = str(config.safeflags)
     if config.x87double is not None:
         box64_env["BOX64_DYNAREC_X87DOUBLE"] = str(config.x87double)
+    if config.nativeflags is not None:
+        box64_env["BOX64_DYNAREC_NATIVEFLAGS"] = str(config.nativeflags)
     box64_env.update(config.extra_env)
 
     box64_state_path = built.elf_path.parent / "box64_state.bin"
@@ -196,8 +212,8 @@ def run_oracle(
     cmd: List[str] = []
     if qemu_bin:
         cmd.append(qemu_bin)
-        if config.qemu_cpu:
-            cmd.extend(["-cpu", config.qemu_cpu])
+        if effective_qemu_cpu:
+            cmd.extend(["-cpu", effective_qemu_cpu])
         if sysroot:
             cmd.extend(["-L", sysroot])
     cmd.extend([config.box64_bin, str(built.elf_path)])
@@ -357,6 +373,13 @@ def run_oracle(
     else:
         status = "pass"
 
+    hint_3527 = issue_3527_diagnostic_hint(
+        config.arch,
+        dynarec_test=config.dynarec_test,
+        nativeflags=config.nativeflags,
+        status=status,
+    )
+
     return OracleReport(
         status=status,
         arch=config.arch,
@@ -370,5 +393,6 @@ def run_oracle(
         command=cmd,
         box64_env=box64_env,
         native_comparison=native_comparison,
+        cosim_3527_hint=hint_3527,
         raw_output=combined if include_raw else None,
     )

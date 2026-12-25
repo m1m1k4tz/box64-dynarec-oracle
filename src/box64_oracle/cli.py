@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from .ab import run_ab_harness
 from .assembler import (
     AssemblyError,
     build_test_elf,
@@ -22,6 +23,7 @@ from .assembler import (
 )
 from .batch import build_batch_cases, parse_seeds_spec, run_batch
 from .runner import ARCH_PROFILES, RunConfig, run_oracle
+from .rv64 import RV64_CPU_PROFILES, parse_rv64_profiles_spec
 
 YMM_MENTION_RE = re.compile(r"\bymm(?:1[0-5]|[0-9])\b", re.IGNORECASE)
 
@@ -77,6 +79,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to the Box64 binary (default: $BOX64_BIN or 'box64').",
     )
     p.add_argument(
+        "--box64-b",
+        default=None,
+        help="Optional second Box64 binary for A/B comparison against --box64.",
+    )
+    p.add_argument(
         "--qemu",
         default=None,
         help="Explicit path to QEMU user-mode binary (auto-detected from --arch by default).",
@@ -84,7 +91,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--qemu-cpu",
         default=None,
-        help="Optional QEMU -cpu model (e.g. 'max' for RV64 vector/extension testing).",
+        help="Optional QEMU -cpu model (e.g. 'rv64,v=true,vlen=256,zba=true,zbb=true,zbs=true,zfa=true').",
+    )
+    p.add_argument(
+        "--rv64-profile",
+        choices=sorted(RV64_CPU_PROFILES.keys()),
+        default=None,
+        help="Named RV64 QEMU CPU extension profile (e.g. vlen128, vlen256, vlen256_zfa, vlen256_zfa_zacas).",
+    )
+    p.add_argument(
+        "--rv64-profiles",
+        default=None,
+        metavar="SPEC",
+        help="Sweep multiple RV64 CPU profiles in A/B harness mode ('default', 'all', or comma-separated names).",
     )
     p.add_argument(
         "--no-qemu",
@@ -214,6 +233,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--safeflags", type=int, choices=(0, 1, 2), default=None, help="BOX64_DYNAREC_SAFEFLAGS (0-2).")
     p.add_argument("--x87double", type=int, choices=(0, 1, 2), default=None, help="BOX64_DYNAREC_X87DOUBLE (0-2).")
     p.add_argument(
+        "--nativeflags",
+        type=int,
+        choices=(0, 1),
+        default=None,
+        help="BOX64_DYNAREC_NATIVEFLAGS (0-1). Use 0 on RV64/LA64 to work around #3527 under BOX64_DYNAREC_TEST.",
+    )
+    p.add_argument(
+        "--no-dynarec-test",
+        action="store_true",
+        help="Disable BOX64_DYNAREC_TEST (use with --compare-native to test NATIVEFLAGS=1 without hitting #3527).",
+    )
+    p.add_argument(
+        "--cosim-3527",
+        action="store_true",
+        help=(
+            "Run the 3-way #3527 (SPILL_NF_REGISTERS) cosim probe: NATIVEFLAGS=0 + DYNAREC_TEST, "
+            "NATIVEFLAGS=1 + DYNAREC_TEST, and NATIVEFLAGS=1 + native x86_64 comparison."
+        ),
+    )
+    p.add_argument(
         "--env",
         action="append",
         default=[],
@@ -271,13 +310,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         extra_env = dict(_parse_kv(args.env, "--env"))
         raw_bytes = parse_hex_bytes(args.hex_bytes) if args.hex_bytes is not None else None
         seeds_list = parse_seeds_spec(args.seeds) if args.seeds is not None else None
+        rv64_profiles = (
+            parse_rv64_profiles_spec(args.rv64_profiles)
+            if args.rv64_profiles is not None
+            else None
+        )
     except ValueError as exc:
         _emit_json({"status": "error", "error": f"Invalid argument: {exc}"}, args.compact)
         return 2
 
     mentions_ymm = bool(args.asm and YMM_MENTION_RE.search(args.asm))
     effective_seed_avx = bool(args.seed_avx or mentions_ymm or base_ymms)
-    capture_state = bool(args.compare_native)
+    capture_state = bool(args.compare_native or args.cosim_3527)
     capture_avx = bool(args.capture_avx or (capture_state and effective_seed_avx))
 
     config = RunConfig(
@@ -287,12 +331,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         use_qemu=not args.no_qemu,
         sysroot=args.sysroot,
         qemu_cpu=args.qemu_cpu,
+        rv64_profile=args.rv64_profile,
         avx=args.avx,
         strongmem=args.strongmem,
         fastnan=args.fastnan,
         fastround=args.fastround,
         safeflags=args.safeflags,
         x87double=args.x87double,
+        nativeflags=args.nativeflags,
+        dynarec_test=not args.no_dynarec_test,
         full_range=args.full_range,
         compare_native=args.compare_native,
         ignore_mxcsr_flags=args.ignore_mxcsr_flags,
@@ -301,10 +348,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     is_batch = bool(seeds_list is not None or args.fp_edges or args.rounding_modes)
+    batch_cases = None
     if is_batch:
         if args.seed is not None and seeds_list is None:
             seeds_list = [args.seed]
-        cases = build_batch_cases(
+        batch_cases = build_batch_cases(
             seeds=seeds_list,
             fp_edges=args.fp_edges,
             fp_precision=args.fp_precision,
@@ -316,9 +364,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_mxcsr=mxcsr,
             scratch_reg=args.scratch_reg,
         )
+
+    is_ab = bool(args.box64_b or rv64_profiles or args.cosim_3527)
+    if is_ab:
+        ab_gprs = dict(base_gprs)
+        ab_xmms = dict(base_xmms)
+        ab_ymms = dict(base_ymms)
+        if not is_batch and args.seed is not None:
+            sg, sx, sy = generate_seeded_state(
+                args.seed,
+                seed_avx=effective_seed_avx,
+                scratch_reg=args.scratch_reg,
+            )
+            sg.update(ab_gprs)
+            sx.update(ab_xmms)
+            sy.update(ab_ymms)
+            ab_gprs, ab_xmms, ab_ymms = sg, sx, sy
+
+        ab_report = run_ab_harness(
+            config,
+            box64_b=args.box64_b,
+            rv64_profiles=rv64_profiles,
+            cosim_3527=args.cosim_3527,
+            asm_snippet=args.asm,
+            raw_bytes=raw_bytes,
+            syntax=args.syntax,
+            base_gprs=ab_gprs,
+            base_xmms=ab_xmms,
+            base_ymms=ab_ymms,
+            mxcsr=mxcsr,
+            scratch_reg=args.scratch_reg,
+            check_flags=not args.no_check_flags,
+            flags_reg=args.flags_reg,
+            capture_state=capture_state,
+            capture_avx=capture_avx,
+            batch_cases=batch_cases,
+            fail_fast=args.fail_fast,
+            include_raw=args.include_raw,
+        )
+        _emit_json(ab_report, args.compact)
+        status = ab_report["status"]
+        if status in ("pass", "skipped"):
+            return 0
+        if status == "fail":
+            return 1
+        return 2
+
+    if is_batch:
+        assert batch_cases is not None
         try:
             batch_report = run_batch(
-                cases,
+                batch_cases,
                 asm=args.asm,
                 hex_bytes=raw_bytes,
                 syntax=args.syntax,
