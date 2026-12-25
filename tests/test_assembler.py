@@ -101,6 +101,39 @@ class TestAssembler(unittest.TestCase):
             self.assertEqual(built.flags_reg, "ebp")
             self.assertIn(".code32", built.asm_source)
 
+    def test_build_elf_m32_capture_state_snapshot(self) -> None:
+        import os
+        import subprocess
+        from box64_oracle.state import SNAPSHOT_SIZE, parse_state_snapshot
+
+        with tempfile.TemporaryDirectory() as td:
+            built = build_test_elf(
+                Path(td),
+                asm="add eax, ebx; addps xmm0, xmm1",
+                gprs={"eax": 0x1000, "ebx": 0x0234},
+                xmms={
+                    "xmm0": (0x3F800000_3F800000, 0x3F800000_3F800000),
+                    "xmm1": (0x40000000_40000000, 0x40000000_40000000),
+                },
+                check_flags=True,
+                capture_state=True,
+                m32=True,
+            )
+            self.assertTrue(built.m32)
+            self.assertTrue(built.capture_state)
+            self.assertIn("int 0x80", built.asm_source)
+            if os.uname().machine == "x86_64":
+                state_path = Path(td) / "oracle_state.bin"
+                proc = subprocess.run(
+                    [str(built.elf_path), str(state_path)], capture_output=True, check=False
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                raw = state_path.read_bytes()
+                self.assertEqual(len(raw), SNAPSHOT_SIZE)
+                snap = parse_state_snapshot(raw)
+                self.assertEqual(snap.gprs["rax"], 0x1234)
+                self.assertEqual(snap.vecs[0][:2], (0x40400000_40400000, 0x40400000_40400000))
+
     def test_generate_source_rejects_bad_args(self) -> None:
         with self.assertRaises(ValueError):
             generate_assembly_source()

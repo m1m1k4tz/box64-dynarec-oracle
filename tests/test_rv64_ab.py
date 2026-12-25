@@ -42,6 +42,12 @@ class TestRv64ProfilesAndCosimUnit(unittest.TestCase):
         full = resolve_rv64_profile("vlen256_full")
         self.assertIn("zicond=true", full.qemu_cpu)
         self.assertIn("zvkned=true", full.qemu_cpu)
+        self.assertIn("zvbc=true", full.qemu_cpu)
+        self.assertIn("zvfh=true", full.qemu_cpu)
+
+        thead = resolve_rv64_profile("xtheadvector")
+        self.assertIn("xtheadvector=true", thead.qemu_cpu)
+        self.assertIn("xtheadvector", thead.extensions)
 
         zacas = resolve_rv64_profile("vlen256_zfa_zacas")
         self.assertIn("zacas=true", zacas.qemu_cpu)
@@ -504,6 +510,32 @@ class TestRv64AbEndToEnd(unittest.TestCase):
         self.assertEqual(data["status"], "pass")
         self.assertTrue(data["initial_state"]["m32"])
         self.assertGreater(len(data["snippet_host_disassembly"]), 0)
+
+    def test_rv64_m32_box32_compare_native(self) -> None:
+        """Live 32-bit Box32 (--m32 --compare-native) snapshot comparison against native i386."""
+        rc, data = self._run_oracle(
+            "--m32",
+            "--asm",
+            "add eax, ebx; addps xmm0, xmm1",
+            "--reg",
+            "eax=0x1000",
+            "--reg",
+            "ebx=0x234",
+            "--xmm",
+            "xmm0=0x3f8000003f800000_3f8000003f800000",
+            "--xmm",
+            "xmm1=0x4000000040000000_4000000040000000",
+            "--nativeflags",
+            "0",
+            "--compare-native",
+            "--ignore-mxcsr-flags",
+            "--rv64-profile",
+            "vlen256_zfa",
+        )
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["status"], "pass")
+        self.assertTrue(data["initial_state"]["m32"])
+        self.assertEqual(data["native_comparison"]["status"], "pass")
 
 
 if __name__ == "__main__":
