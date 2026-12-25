@@ -80,6 +80,82 @@ Run directly from the repository:
 | `--rounding-modes` | Cross-product each case with all 4 IEEE-754 MXCSR rounding modes (`RNE=0x1f80`, `RDN=0x3f80`, `RUP=0x5f80`, `RTZ=0x7f80`). |
 | `--fail-fast` | Stop a batch sweep on the first failing or errored case. |
 
+## RV64 A/B Harness, `#3527` Cosim & Opcode-Gap Fuzzer
+
+Test RV64 extension combinations (`VLEN=128/256`, `Zba/Zbb/Zbc/Zbs`, `Zfa`, `Zicond`, `Zvkned`, `Zacas`), compare candidate builds A vs B, isolate `#3527` (`SPILL_NF_REGISTERS`), and fuzz all RV64 opcode gaps from `box64-opcode-matrix` under `qemu-riscv64`:
+
+```bash
+# List named RV64 CPU profiles and probe local qemu-riscv64 support
+./scripts/agent_verify_inst.py --list-rv64-profiles
+
+# Sweep multiple RV64 CPU profiles on a single instruction (gracefully skips unsupported QEMU extensions)
+./scripts/agent_verify_inst.py \
+  --arch rv64 \
+  --box64 /path/to/rv64/box64 \
+  --rv64-profiles scalar,vlen128,vlen256,vlen256_zfa \
+  --asm "roundsd xmm0, xmm1, 0" \
+  --fp-edges --fp-precision f64 --compare-native --ignore-mxcsr-flags
+
+# A/B compare two Box64 binaries (diffing final state + host RV64 disassembly)
+./scripts/agent_verify_inst.py \
+  --arch rv64 \
+  --box64 /path/to/baseline/box64 \
+  --box64-b /path/to/candidate/box64 \
+  --rv64-profile vlen256_zfa \
+  --asm "vfmadd213ps ymm0, ymm1, ymm2" \
+  --seeds 5 --compare-native --ignore-mxcsr-flags
+
+# Mask a host extension via BOX64_DYNAREC_NOHOSTEXT (e.g. isolate Zfa codegen)
+./scripts/agent_verify_inst.py \
+  --arch rv64 \
+  --box64 /path/to/rv64/box64 \
+  --rv64-profile vlen256_zfa \
+  --nohostext zfa \
+  --asm "roundsd xmm0, xmm1, 0" \
+  --compare-native --ignore-mxcsr-flags
+
+# 3-way #3527 (SPILL_NF_REGISTERS) cosim probe:
+# compares NATIVEFLAGS=0 + DYNAREC_TEST, NATIVEFLAGS=1 + DYNAREC_TEST, and NATIVEFLAGS=1 vs native x86_64
+./scripts/agent_verify_inst.py \
+  --arch rv64 \
+  --box64 /path/to/rv64/box64 \
+  --rv64-profile vlen256_zfa \
+  --cosim-3527 --compare-native \
+  --asm "cmp rax, rbx; jl 1f; mov rcx, 1; 1: nop" \
+  --reg rax=0xfffffffffffffffb --reg rbx=10
+
+# Fuzz RV64 opcode gaps from box64-opcode-matrix (optionally filtered by prefix/limit)
+./scripts/agent_verify_inst.py \
+  --arch rv64 \
+  --box64 /path/to/rv64/box64 \
+  --rv64-profile vlen256_zfa \
+  --fuzz-gaps-from /path/to/box64 \
+  --gap-prefix VEX_0x66_0x0F_0x38 \
+  --compare-native --ignore-mxcsr-flags
+
+# Track newly implemented DynaRec ops across A vs B using a precomputed gaps JSON
+./scripts/agent_verify_inst.py \
+  --arch rv64 \
+  --box64 /path/to/baseline/box64 \
+  --box64-b /path/to/candidate/box64 \
+  --rv64-profile vlen256_zfa \
+  --gaps-json /tmp/rv64_gaps.json \
+  --compare-native --ignore-mxcsr-flags
+```
+
+| Flag | Description |
+|---|---|
+| `--list-rv64-profiles` | Print all named RV64 QEMU CPU profiles and probe whether local `qemu-riscv64` supports each extension. |
+| `--rv64-profile NAME` | Select a single RV64 profile (e.g. `scalar`, `bitmanip`, `vlen128`, `vlen256`, `vlen128_zfa`, `vlen256_zfa`, `vlen256_full`, `vlen256_zfa_zacas`). |
+| `--rv64-profiles SPEC` | Sweep multiple profiles (`default`, `all`, or comma-separated names) in A/B harness mode. |
+| `--box64-b PATH` | Second Box64 binary for A/B comparison against `--box64` (works in single, batch, and gap-fuzzer modes). |
+| `--nativeflags {0,1}` | Set `BOX64_DYNAREC_NATIVEFLAGS` (`0` works around `#3527` under `BOX64_DYNAREC_TEST` on RV64/LA64). |
+| `--nohostext LIST` | Set `BOX64_DYNAREC_NOHOSTEXT` (e.g. `zfa`, `v`) to mask host extensions at runtime. |
+| `--no-dynarec-test` | Disable `BOX64_DYNAREC_TEST` (pair with `--compare-native` to test `NATIVEFLAGS=1` directly). |
+| `--cosim-3527` | Run the 3-way `#3527` (`SPILL_NF_REGISTERS`) cosimulation probe. |
+| `--fuzz-gaps-from REPO` / `--gaps-json PATH` | Fuzz synthesizable user-mode gaps from `box64-opcode-matrix` (skips privileged/32-bit-only ops, marks `VRSQRTSS`/`VRCPSS` as `approx_native`, tracks `newly_emitted_pass_in_b` in A/B mode). |
+| `--gap-prefix PREFIX` / `--gap-limit N` | Filter gap fuzzing to a specific opcode prefix or maximum count. |
+
 Or install as a CLI package:
 
 ```bash
