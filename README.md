@@ -218,6 +218,21 @@ agent-verify-inst --help
 
 When an EFLAGS mismatch is caught via the materialized `pushfq; pop <flags-reg>` capture, the mismatch entry sets `"is_eflags_capture": true`, decodes individual differing flag bits (`CF`, `PF`, `AF`, `ZF`, `SF`, `TF`, `IF`, `DF`, `OF`) under `eflags_diff`, and attaches `snippet_host_disassembly` for the tested instructions.
 
+## Use Cases for Maintainers
+
+### General
+- **Turn any bug report into a deterministic minimal reproducer**: Copy the faulting instruction bytes from a user's `BOX64_SHOWSEGV=1` log into `--hex "..."` (or `--asm "..."`) with `--seed` or explicit `--reg`/`--xmm`/`--ymm` values to reproduce a mismatch in seconds without needing the full game or binary.
+- **Catch bugs shared by both Interpreter and DynaRec**: `BOX64_DYNAREC_TEST` only catches *differences* between Box64's Interpreter and DynaRec. Adding `--compare-native` on an `x86_64` host checks both against real silicon across GPRs, `RFLAGS`, `MXCSR`, `XMM`/`YMM`, and scratch memory.
+- **Verify IEEE-754 corner cases during PR review**: Combine `--fp-edges --fp-precision {f32,f64,both} --rounding-modes` to sweep `±0`, subnormals, `±Inf`, `qNaN`/`sNaN`, and int-conversion bounds across all four MXCSR rounding modes before merging floating-point or SIMD changes.
+- **Review PRs with side-by-side host disassembly diffs**: Pass `--box64 <base> --box64-b <pr>` to confirm both state equivalence and the exact emitted host instructions (ARM64/RV64/LA64/PPC64LE) that changed in a PR.
+
+### RISC-V (RV64) Specific
+- **Develop and review RV64 DynaRec changes without hardware**: Run `RV64` builds under `qemu-riscv64` with `--arch rv64 --rv64-profile ...` to verify RVV, Zba/Zbb/Zbc/Zbs, Zfa, Zicond, Zvkned, and `LOCK` atomics deterministically from an `x86_64` workstation or CI runner.
+- **Verify `Zfa` and `VLEN` fallback paths**: Use `--rv64-profiles scalar,vlen128,vlen256,vlen256_zfa` or `--nohostext zfa` to ensure that disabling `Zfa` or running on `VLEN=128` vs. `VLEN=256` produces identical results and exercises the intended fallback codegen.
+- **Validate `LOCK` atomics and `STRONGMEM` ordering**: Test `lock cmpxchg`, `lock xadd`, and `lock cmpxchg16b` with `--scratch-reg rdi --strongmem 0/1/2` (and `vlen256_zfa_zacas` when QEMU/hardware exposes `Zacas`) to verify atomic sequences and barriers.
+- **Diagnose `#3527` (`SPILL_NF_REGISTERS`) without false positives**: Use `--cosim-3527 --compare-native` to compare `NATIVEFLAGS=0 + DYNAREC_TEST`, `NATIVEFLAGS=1 + DYNAREC_TEST`, and `NATIVEFLAGS=1` against native `x86_64` silicon so you can tell whether a failure is real nativeflags fusion corruption or `env.c` disabling nativeflags under test.
+- **Track RV64 opcode-gap PRs automatically**: Run `--fuzz-gaps-from /path/to/box64` (or `--gaps-json`) against `--box64 <base> --box64-b <pr>` to fuzz synthesizable RV64 opcode gaps from `box64-opcode-matrix` and report `newly_emitted_pass_in_b` whenever a PR moves an instruction from interpreter fallback to DynaRec.
+
 ## Running Tests
 
 ```bash
