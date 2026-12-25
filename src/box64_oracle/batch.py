@@ -3,14 +3,16 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import struct
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .assembler import AssemblyError, build_test_elf, generate_seeded_state
-from .runner import OracleReport, RunConfig, run_oracle
+from .assembler import AssemblyError, BuiltElf, build_test_elf, generate_seeded_state
+from .runner import OracleReport, RunConfig, run_native_snapshot, run_oracle
+from .state import CapturedState
 
 MXCSR_ROUNDING_MODES: Tuple[Tuple[str, int], ...] = (
     ("rne", 0x1F80),  # Round to nearest even
@@ -354,6 +356,74 @@ def build_batch_cases(
     return cases
 
 
+@dataclasses.dataclass
+class PrebuiltBatchCase:
+    case: BatchCase
+    built: Optional[BuiltElf]
+    build_error: Optional[str] = None
+    native_snapshot: Optional[Tuple[Optional[CapturedState], Optional[Dict[str, object]]]] = None
+
+
+def prepare_batch_cases(
+    cases: Sequence[BatchCase],
+    base_dir: Path,
+    *,
+    asm: Optional[str],
+    hex_bytes: Optional[bytes],
+    syntax: str,
+    scratch_reg: Optional[str],
+    check_flags: bool,
+    flags_reg: str,
+    capture_state: bool,
+    capture_avx: bool,
+    m32: bool = False,
+    precompute_native: bool = False,
+    timeout_sec: float = 30.0,
+    jobs: int = 1,
+) -> List[PrebuiltBatchCase]:
+    """Assemble all batch ELF binaries once (optionally in parallel) and cache native snapshots."""
+
+    def _build_one(idx_case: Tuple[int, BatchCase]) -> PrebuiltBatchCase:
+        idx, case = idx_case
+        cdir = base_dir / f"case_{idx:03d}"
+        cdir.mkdir(parents=True, exist_ok=True)
+        try:
+            built = build_test_elf(
+                cdir,
+                asm=asm,
+                hex_bytes=hex_bytes,
+                syntax=syntax,
+                gprs=case.gprs,
+                xmms=case.xmms,
+                ymms=case.ymms,
+                mxcsr=case.mxcsr,
+                scratch_reg=scratch_reg,
+                check_flags=check_flags,
+                flags_reg=flags_reg,
+                capture_state=capture_state,
+                capture_avx=capture_avx,
+                m32=m32,
+            )
+        except (AssemblyError, ValueError, OSError) as exc:
+            return PrebuiltBatchCase(case=case, built=None, build_error=str(exc))
+
+        native_snap = None
+        if precompute_native and capture_state:
+            native_snap = run_native_snapshot(
+                built,
+                timeout_sec=timeout_sec,
+                state_path=cdir / "native_state_cached.bin",
+            )
+        return PrebuiltBatchCase(case=case, built=built, native_snapshot=native_snap)
+
+    indexed = list(enumerate(cases))
+    workers = max(1, min(jobs, len(indexed) or 1))
+    if workers == 1:
+        return [_build_one(item) for item in indexed]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(_build_one, indexed))
+
+
 def run_batch(
     cases: Sequence[BatchCase],
     *,
@@ -369,8 +439,11 @@ def run_batch(
     config: RunConfig,
     fail_fast: bool = False,
     include_raw: bool = False,
+    jobs: int = 1,
+    state_prefix: str = "",
+    prebuilt_cases: Optional[Sequence[PrebuiltBatchCase]] = None,
 ) -> Dict[str, object]:
-    """Run all BatchCases and return a compact JSON-serializable batch report."""
+    """Run all BatchCases (optionally in parallel or from prebuilt ELFs) and return a JSON-serializable report."""
     passed = 0
     failed = 0
     errored = 0
@@ -378,37 +451,58 @@ def run_batch(
     native_failures = 0
     x64_disassembly: List[str] = []
     snippet_host_disassembly: List[Dict[str, object]] = []
+    codegen_metrics: Optional[Dict[str, object]] = None
     case_summaries: List[Dict[str, object]] = []
     failures: List[Dict[str, object]] = []
 
-    with tempfile.TemporaryDirectory(prefix="box64-oracle-batch-") as td:
-        base_dir = Path(td)
-        for idx, case in enumerate(cases):
-            cdir = base_dir / f"case_{idx:03d}"
-            cdir.mkdir(parents=True, exist_ok=True)
-            try:
-                built = build_test_elf(
-                    cdir,
-                    asm=asm,
-                    hex_bytes=hex_bytes,
-                    syntax=syntax,
-                    gprs=case.gprs,
-                    xmms=case.xmms,
-                    ymms=case.ymms,
-                    mxcsr=case.mxcsr,
-                    scratch_reg=scratch_reg,
-                    check_flags=check_flags,
-                    flags_reg=flags_reg,
-                    capture_state=capture_state,
-                    capture_avx=capture_avx,
-                    m32=m32,
+    def _run_prebuilt_item(
+        idx: int, item: PrebuiltBatchCase
+    ) -> Tuple[PrebuiltBatchCase, Optional[OracleReport]]:
+        if item.built is None:
+            return item, None
+        suffix = f"_{state_prefix}_{idx:03d}" if state_prefix else f"_{idx:03d}"
+        rep = run_oracle(
+            item.built,
+            config,
+            include_raw=include_raw,
+            state_suffix=suffix,
+            native_state_override=item.native_snapshot if config.compare_native else None,
+        )
+        return item, rep
+
+    def _process_results(
+        prepared: Sequence[PrebuiltBatchCase],
+    ) -> None:
+        nonlocal passed, failed, errored, dynarec_failures, native_failures
+        nonlocal x64_disassembly, snippet_host_disassembly, codegen_metrics
+
+        effective_jobs = 1 if fail_fast else max(1, min(jobs, len(prepared) or 1))
+        if effective_jobs == 1:
+            pairs: List[Tuple[PrebuiltBatchCase, Optional[OracleReport]]] = []
+            for idx, item in enumerate(prepared):
+                pair = _run_prebuilt_item(idx, item)
+                pairs.append(pair)
+                if fail_fast:
+                    _, rep = pair
+                    if rep is None or rep.status != "pass":
+                        break
+        else:
+            with ThreadPoolExecutor(max_workers=effective_jobs) as pool:
+                pairs = list(
+                    pool.map(
+                        lambda arg: _run_prebuilt_item(arg[0], arg[1]),
+                        enumerate(prepared),
+                    )
                 )
-            except (AssemblyError, ValueError, OSError) as exc:
+
+        for item, report in pairs:
+            case = item.case
+            if item.built is None or report is None:
                 errored += 1
                 err_entry = {
                     "case": case.name,
                     "status": "error",
-                    "error": str(exc),
+                    "error": item.build_error or "Failed to build test ELF",
                 }
                 case_summaries.append(err_entry)
                 failures.append(err_entry)
@@ -417,11 +511,12 @@ def run_batch(
                 continue
 
             if not x64_disassembly:
-                x64_disassembly = built.disassembly
+                x64_disassembly = item.built.disassembly
 
-            report: OracleReport = run_oracle(built, config, include_raw=include_raw)
             if not snippet_host_disassembly and report.snippet_host_disassembly:
                 snippet_host_disassembly = [d.to_dict() for d in report.snippet_host_disassembly]
+            if codegen_metrics is None and report.codegen_metrics is not None:
+                codegen_metrics = report.codegen_metrics
 
             has_dyn_fail = len(report.mismatches) > 0
             has_nat_fail = bool(
@@ -462,6 +557,53 @@ def run_batch(
                 if fail_fast:
                     break
 
+    if prebuilt_cases is not None:
+        _process_results(prebuilt_cases)
+        total_cases = len(prebuilt_cases)
+    else:
+        total_cases = len(cases)
+        with tempfile.TemporaryDirectory(prefix="box64-oracle-batch-") as td:
+            base_dir = Path(td)
+            if fail_fast and jobs <= 1:
+                for idx, case in enumerate(cases):
+                    built_one = prepare_batch_cases(
+                        [case],
+                        base_dir / f"seq_{idx:03d}",
+                        asm=asm,
+                        hex_bytes=hex_bytes,
+                        syntax=syntax,
+                        scratch_reg=scratch_reg,
+                        check_flags=check_flags,
+                        flags_reg=flags_reg,
+                        capture_state=capture_state,
+                        capture_avx=capture_avx,
+                        m32=m32,
+                        precompute_native=False,
+                        timeout_sec=config.timeout_sec,
+                        jobs=1,
+                    )
+                    _process_results(built_one)
+                    if failed > 0 or errored > 0:
+                        break
+            else:
+                prepared = prepare_batch_cases(
+                    cases,
+                    base_dir,
+                    asm=asm,
+                    hex_bytes=hex_bytes,
+                    syntax=syntax,
+                    scratch_reg=scratch_reg,
+                    check_flags=check_flags,
+                    flags_reg=flags_reg,
+                    capture_state=capture_state,
+                    capture_avx=capture_avx,
+                    m32=m32,
+                    precompute_native=config.compare_native,
+                    timeout_sec=config.timeout_sec,
+                    jobs=max(1, jobs),
+                )
+                _process_results(prepared)
+
     if failed > 0:
         overall = "fail"
     elif errored > 0:
@@ -469,13 +611,13 @@ def run_batch(
     else:
         overall = "pass"
 
-    return {
+    out: Dict[str, object] = {
         "mode": "batch",
         "status": overall,
         "arch": config.arch,
         "compare_native": config.compare_native,
         "x64_disassembly": x64_disassembly,
-        "total_cases": len(cases),
+        "total_cases": total_cases,
         "executed_cases": len(case_summaries),
         "passed": passed,
         "failed": failed,
@@ -486,3 +628,6 @@ def run_batch(
         "cases": case_summaries,
         "failures": failures,
     }
+    if codegen_metrics is not None:
+        out["codegen_metrics"] = codegen_metrics
+    return out
