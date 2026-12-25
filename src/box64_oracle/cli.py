@@ -22,8 +22,9 @@ from .assembler import (
     parse_u256,
 )
 from .batch import build_batch_cases, parse_seeds_spec, run_batch
-from .runner import ARCH_PROFILES, RunConfig, run_oracle
-from .rv64 import RV64_CPU_PROFILES, parse_rv64_profiles_spec
+from .fuzzer import fuzz_opcode_gaps, load_opcode_gaps
+from .runner import ARCH_PROFILES, RunConfig, resolve_qemu_and_sysroot, run_oracle
+from .rv64 import RV64_CPU_PROFILES, parse_rv64_profiles_spec, probe_qemu_cpu_support
 
 YMM_MENTION_RE = re.compile(r"\bymm(?:1[0-5]|[0-9])\b", re.IGNORECASE)
 
@@ -59,6 +60,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--hex",
         dest="hex_bytes",
         help="Raw x86_64 machine-code bytes in hex (e.g. '48 01 d8' or 'c4e275a8c2').",
+    )
+    src.add_argument(
+        "--fuzz-gaps-from",
+        default=None,
+        metavar="BOX64_REPO",
+        help="Load opcode gaps for --arch from box64-opcode-matrix and fuzz all synthesizable user-mode gaps.",
+    )
+    src.add_argument(
+        "--gaps-json",
+        default=None,
+        metavar="PATH",
+        help="Load pre-computed box64-opcode-matrix gaps JSON file and fuzz all synthesizable user-mode gaps.",
+    )
+    src.add_argument(
+        "--list-rv64-profiles",
+        action="store_true",
+        help="List named RV64 QEMU CPU profiles and probe local qemu-riscv64 support.",
     )
 
     p.add_argument(
@@ -240,6 +258,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="BOX64_DYNAREC_NATIVEFLAGS (0-1). Use 0 on RV64/LA64 to work around #3527 under BOX64_DYNAREC_TEST.",
     )
     p.add_argument(
+        "--nohostext",
+        default=None,
+        help="BOX64_DYNAREC_NOHOSTEXT comma-separated extensions to mask off (e.g. 'zfa' or 'v').",
+    )
+    p.add_argument(
+        "--gap-prefix",
+        default=None,
+        help="Filter --fuzz-gaps-from / --gaps-json to a specific opcode prefix (e.g. VEX_0x66_0x0F_0x38).",
+    )
+    p.add_argument(
+        "--gap-limit",
+        type=int,
+        default=None,
+        help="Maximum number of opcode gaps to fuzz from --fuzz-gaps-from / --gaps-json.",
+    )
+    p.add_argument(
+        "--tools-root",
+        default=None,
+        help="Directory containing sibling box64-* companion repos (auto-detected if omitted).",
+    )
+    p.add_argument(
         "--no-dynarec-test",
         action="store_true",
         help="Disable BOX64_DYNAREC_TEST (use with --compare-native to test NATIVEFLAGS=1 without hitting #3527).",
@@ -294,6 +333,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.list_rv64_profiles:
+        qemu_bin = args.qemu
+        if not qemu_bin:
+            try:
+                qemu_bin, _ = resolve_qemu_and_sysroot("rv64", None, None, True)
+            except FileNotFoundError:
+                qemu_bin = None
+        profiles_out = []
+        for prof in RV64_CPU_PROFILES.values():
+            entry = prof.to_dict()
+            if qemu_bin:
+                supported, reason = probe_qemu_cpu_support(qemu_bin, prof.qemu_cpu)
+                entry["supported"] = supported
+                entry["probe_error"] = reason
+            else:
+                entry["supported"] = None
+                entry["probe_error"] = "qemu-riscv64 not found"
+            profiles_out.append(entry)
+        _emit_json(
+            {"mode": "list_rv64_profiles", "qemu_bin": qemu_bin, "profiles": profiles_out},
+            args.compact,
+        )
+        return 0
+
     try:
         base_gprs: Dict[str, int] = {}
         base_xmms: Dict[str, Tuple[int, int]] = {}
@@ -339,6 +402,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         safeflags=args.safeflags,
         x87double=args.x87double,
         nativeflags=args.nativeflags,
+        nohostext=args.nohostext,
         dynarec_test=not args.no_dynarec_test,
         full_range=args.full_range,
         compare_native=args.compare_native,
@@ -346,6 +410,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         extra_env=extra_env,
         timeout_sec=args.timeout,
     )
+
+    if args.fuzz_gaps_from or args.gaps_json:
+        try:
+            gaps = load_opcode_gaps(
+                box64_repo=args.fuzz_gaps_from,
+                gaps_json_path=args.gaps_json,
+                arch=args.arch,
+                tools_root=args.tools_root,
+                prefix=args.gap_prefix,
+                limit=args.gap_limit,
+            )
+            fuzz_seeds = seeds_list if seeds_list is not None else ([args.seed] if args.seed is not None else [1])
+            config_b = (
+                RunConfig(
+                    arch=args.arch,
+                    box64_bin=args.box64_b,
+                    qemu_bin=args.qemu,
+                    use_qemu=not args.no_qemu,
+                    sysroot=args.sysroot,
+                    qemu_cpu=args.qemu_cpu,
+                    rv64_profile=args.rv64_profile,
+                    avx=args.avx,
+                    strongmem=args.strongmem,
+                    fastnan=args.fastnan,
+                    fastround=args.fastround,
+                    safeflags=args.safeflags,
+                    x87double=args.x87double,
+                    nativeflags=args.nativeflags,
+                    nohostext=args.nohostext,
+                    dynarec_test=not args.no_dynarec_test,
+                    full_range=args.full_range,
+                    compare_native=args.compare_native,
+                    ignore_mxcsr_flags=args.ignore_mxcsr_flags,
+                    extra_env=dict(extra_env),
+                    timeout_sec=args.timeout,
+                )
+                if args.box64_b
+                else None
+            )
+            fuzz_report = fuzz_opcode_gaps(
+                gaps,
+                config,
+                config_b=config_b,
+                seeds=fuzz_seeds,
+                fail_fast=args.fail_fast,
+                include_raw=args.include_raw,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            _emit_json({"status": "error", "error": str(exc)}, args.compact)
+            return 2
+
+        _emit_json(fuzz_report, args.compact)
+        status = fuzz_report["status"]
+        if status == "pass":
+            return 0
+        if status == "fail":
+            return 1
+        return 2
 
     is_batch = bool(seeds_list is not None or args.fp_edges or args.rounding_modes)
     batch_cases = None

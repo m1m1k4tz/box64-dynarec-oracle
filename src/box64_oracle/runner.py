@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 from .assembler import BuiltElf
 from .parser import DumpedInstruction, MismatchEvent, parse_dynarec_dump, parse_test_mismatches
 from .rv64 import issue_3527_diagnostic_hint, resolve_rv64_profile
-from .state import check_native_x86_64_support, diff_states, parse_state_snapshot
+from .state import CapturedState, check_native_x86_64_support, diff_states, parse_state_snapshot
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,10 +68,12 @@ class RunConfig:
     safeflags: Optional[int] = None
     x87double: Optional[int] = None
     nativeflags: Optional[int] = None
+    nohostext: Optional[str] = None
     dynarec_test: bool = True
     full_range: bool = False
     compare_native: bool = False
     ignore_mxcsr_flags: bool = False
+    allow_interpreter_fallback: bool = False
     extra_env: Dict[str, str] = dataclasses.field(default_factory=dict)
     timeout_sec: float = 30.0
 
@@ -91,6 +93,8 @@ class OracleReport:
     box64_env: Dict[str, str]
     native_comparison: Optional[Dict[str, object]] = None
     cosim_3527_hint: Optional[str] = None
+    interpreter_fallback: bool = False
+    box64_state: Optional[CapturedState] = None
     raw_output: Optional[str] = None
 
     def to_dict(self) -> Dict[str, object]:
@@ -110,6 +114,8 @@ class OracleReport:
             "command": self.command,
             "box64_env": self.box64_env,
         }
+        if self.interpreter_fallback:
+            out["interpreter_fallback"] = True
         if self.native_comparison is not None:
             out["native_comparison"] = self.native_comparison
         if self.cosim_3527_hint is not None:
@@ -201,6 +207,8 @@ def run_oracle(
         box64_env["BOX64_DYNAREC_X87DOUBLE"] = str(config.x87double)
     if config.nativeflags is not None:
         box64_env["BOX64_DYNAREC_NATIVEFLAGS"] = str(config.nativeflags)
+    if config.nohostext is not None:
+        box64_env["BOX64_DYNAREC_NOHOSTEXT"] = config.nohostext
     box64_env.update(config.extra_env)
 
     box64_state_path = built.elf_path.parent / "box64_state.bin"
@@ -282,6 +290,13 @@ def run_oracle(
         if built.test_start <= addr < built.snippet_end
     ]
 
+    box64_state: Optional[CapturedState] = None
+    if built.capture_state and box64_state_path.is_file():
+        try:
+            box64_state = parse_state_snapshot(box64_state_path.read_bytes())
+        except (OSError, ValueError):
+            box64_state = None
+
     native_comparison: Optional[Dict[str, object]] = None
     native_failed = False
     if config.compare_native:
@@ -315,21 +330,20 @@ def run_oracle(
                             "exit_code": nproc.returncode,
                             "diffs": [],
                         }
-                    elif not native_state_path.is_file() or not box64_state_path.is_file():
+                    elif not native_state_path.is_file() or box64_state is None:
                         native_comparison = {
                             "status": "error",
                             "reason": (
                                 "State snapshot missing "
-                                f"(native={native_state_path.is_file()}, box64={box64_state_path.is_file()})"
+                                f"(native={native_state_path.is_file()}, box64={box64_state is not None})"
                             ),
                             "diffs": [],
                         }
                     else:
                         native_st = parse_state_snapshot(native_state_path.read_bytes())
-                        box64_st = parse_state_snapshot(box64_state_path.read_bytes())
                         ndiffs = diff_states(
                             native_st,
-                            box64_st,
+                            box64_state,
                             compare_scratch=built.scratch_reg is not None,
                             check_flags=built.flags_reg is not None,
                             flags_reg=built.flags_reg,
@@ -354,13 +368,14 @@ def run_oracle(
                         "diffs": [],
                     }
 
+    interpreter_fallback = not snippet_dumped
     error: Optional[str] = None
     if mismatches or native_failed:
         status = "fail"
     elif proc.returncode != 0:
         status = "error"
         error = f"Box64 process exited with non-zero status {proc.returncode}"
-    elif not snippet_dumped:
+    elif interpreter_fallback and not config.allow_interpreter_fallback:
         status = "error"
         error = (
             "No DynaRec dump was captured for the test range "
@@ -394,5 +409,7 @@ def run_oracle(
         box64_env=box64_env,
         native_comparison=native_comparison,
         cosim_3527_hint=hint_3527,
+        interpreter_fallback=interpreter_fallback,
+        box64_state=box64_state,
         raw_output=combined if include_raw else None,
     )
