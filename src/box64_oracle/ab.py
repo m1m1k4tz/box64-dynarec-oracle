@@ -16,16 +16,12 @@ from .rv64 import Rv64CpuProfile, probe_qemu_cpu_support
 
 def _snippet_host_inst_count(report_dict: Dict[str, object]) -> Optional[int]:
     """Sum emitted host instruction counts across the tested x86_64 snippet."""
-    if report_dict.get("mode") == "batch":
-        cases = report_dict.get("cases")
-        if not isinstance(cases, list) or not cases:
-            return None
-        first = cases[0]
-        if isinstance(first, dict):
-            return _snippet_host_inst_count(first)
-        return None
     dumped = report_dict.get("snippet_host_disassembly")
     if not isinstance(dumped, list) or not dumped:
+        if report_dict.get("mode") == "batch":
+            cases = report_dict.get("cases")
+            if isinstance(cases, list) and cases and isinstance(cases[0], dict):
+                return _snippet_host_inst_count(cases[0])
         return None
     total = 0
     for item in dumped:
@@ -279,28 +275,28 @@ def run_ab_harness(
                     "status": a_status,
                     "cosim_3527": cosim_a,
                 }
+                effective_status = a_status
                 if box64_b:
                     cfg_b = dataclasses.replace(cfg_a, box64_bin=box64_b)
                     cosim_b = _run_cosim_3527_probe(cfg_b, **run_kwargs)
                     b_status = (
                         "pass"
-                        if cosim_b["verdict"] == "spill_nf_registers_fixed"
-                        else (
-                            "pass"
-                            if cosim_b["verdict"] == "spill_nf_registers_bug_present"
-                            else "fail"
-                        )
+                        if cosim_b["verdict"] in ("spill_nf_registers_fixed", "spill_nf_registers_bug_present")
+                        and cosim_b["nf0_dynarec_test"]["status"] == "pass"  # type: ignore[index]
+                        else "fail"
                     )
                     entry["cosim_3527_b"] = cosim_b
                     entry["ab_verdict"] = _classify_ab_verdict(
                         str(cosim_a["nf1_dynarec_test"]["status"]),  # type: ignore[index]
                         str(cosim_b["nf1_dynarec_test"]["status"]),  # type: ignore[index]
                     )
+                    entry["status"] = b_status
+                    effective_status = b_status
                     if entry["ab_verdict"] == "improved":
                         improved += 1
                     elif entry["ab_verdict"] == "regressed":
                         regressed += 1
-                if a_status == "pass":
+                if effective_status == "pass":
                     passed += 1
                 else:
                     failed += 1

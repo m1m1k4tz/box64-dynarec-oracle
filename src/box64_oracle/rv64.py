@@ -45,15 +45,15 @@ RV64_CPU_PROFILES: Dict[str, Rv64CpuProfile] = {
     ),
     "vlen128": Rv64CpuProfile(
         name="vlen128",
-        qemu_cpu="rv64,v=true,vlen=128,vext_spec=v1.0,zba=true,zbb=true,zbs=true",
-        description="RVV 1.0 VLEN=128 + Zba/Zbb/Zbs",
+        qemu_cpu="rv64,v=true,vlen=128,vext_spec=v1.0,zba=true,zbb=true,zbs=true,zfa=false",
+        description="RVV 1.0 VLEN=128 + Zba/Zbb/Zbs (Zfa disabled)",
         vlen=128,
         extensions=("v", "zba", "zbb", "zbs"),
     ),
     "vlen256": Rv64CpuProfile(
         name="vlen256",
-        qemu_cpu="rv64,v=true,vlen=256,vext_spec=v1.0,zba=true,zbb=true,zbs=true",
-        description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbs",
+        qemu_cpu="rv64,v=true,vlen=256,vext_spec=v1.0,zba=true,zbb=true,zbs=true,zfa=false",
+        description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbs (Zfa disabled)",
         vlen=256,
         extensions=("v", "zba", "zbb", "zbs"),
     ),
@@ -70,6 +70,13 @@ RV64_CPU_PROFILES: Dict[str, Rv64CpuProfile] = {
         description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbs + Zfa",
         vlen=256,
         extensions=("v", "zba", "zbb", "zbs", "zfa"),
+    ),
+    "vlen256_full": Rv64CpuProfile(
+        name="vlen256_full",
+        qemu_cpu="rv64,v=true,vlen=256,vext_spec=v1.0,zba=true,zbb=true,zbc=true,zbs=true,zfa=true,zicond=true,zvkned=true",
+        description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbc/Zbs + Zfa + Zicond + Zvkned",
+        vlen=256,
+        extensions=("v", "zba", "zbb", "zbc", "zbs", "zfa", "zicond", "zvkned"),
     ),
     "vlen128_zfa_zacas": Rv64CpuProfile(
         name="vlen128_zfa_zacas",
