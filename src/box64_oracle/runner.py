@@ -31,7 +31,7 @@ ARCH_PROFILES: Dict[str, ArchProfile] = {
     ),
     "rv64": ArchProfile(
         name="rv64",
-        qemu_candidates=("qemu-riscv64", "qemu-riscv64-static"),
+        qemu_candidates=("qemu-riscv64-static", "qemu-riscv64"),
         sysroot_candidates=("/usr/riscv64-linux-gnu",),
     ),
     "la64": ArchProfile(
@@ -130,6 +130,8 @@ def resolve_qemu_and_sysroot(
     qemu_override: Optional[str],
     sysroot_override: Optional[str],
     use_qemu: bool,
+    *,
+    qemu_cpu: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     if arch not in ARCH_PROFILES:
         raise ValueError(f"Unsupported arch: {arch!r}. Choose from {sorted(ARCH_PROFILES)}")
@@ -140,11 +142,21 @@ def resolve_qemu_and_sysroot(
     profile = ARCH_PROFILES[arch]
     qemu_bin = qemu_override
     if not qemu_bin:
+        found_cands: List[str] = []
         for cand in profile.qemu_candidates:
             found = shutil.which(cand)
-            if found:
-                qemu_bin = found
-                break
+            if found and found not in found_cands:
+                found_cands.append(found)
+        if found_cands:
+            qemu_bin = found_cands[0]
+            if qemu_cpu and len(found_cands) > 1:
+                from .rv64 import probe_qemu_cpu_support
+
+                for cand_path in found_cands:
+                    ok, _ = probe_qemu_cpu_support(cand_path, qemu_cpu)
+                    if ok:
+                        qemu_bin = cand_path
+                        break
     if not qemu_bin:
         raise FileNotFoundError(
             f"No QEMU user-mode binary found for arch={arch!r} "
@@ -169,13 +181,17 @@ def run_oracle(
     include_raw: bool = False,
 ) -> OracleReport:
     """Execute the compiled test ELF under Box64 and parse results into an OracleReport."""
-    qemu_bin, sysroot = resolve_qemu_and_sysroot(
-        config.arch, config.qemu_bin, config.sysroot, config.use_qemu
-    )
-
     effective_qemu_cpu = config.qemu_cpu
     if not effective_qemu_cpu and config.rv64_profile:
         effective_qemu_cpu = resolve_rv64_profile(config.rv64_profile).qemu_cpu
+
+    qemu_bin, sysroot = resolve_qemu_and_sysroot(
+        config.arch,
+        config.qemu_bin,
+        config.sysroot,
+        config.use_qemu,
+        qemu_cpu=effective_qemu_cpu,
+    )
 
     if not config.dynarec_test:
         test_range = "disabled"
@@ -193,6 +209,8 @@ def run_oracle(
         "BOX64_DYNAREC_LOG": "0",
         "BOX64_LOG": "0",
     }
+    if built.m32:
+        box64_env["BOX32_PERSONA32BITS"] = "1"
     if config.avx is not None:
         box64_env["BOX64_AVX"] = str(config.avx)
     if config.strongmem is not None:

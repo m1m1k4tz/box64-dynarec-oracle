@@ -8,10 +8,10 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-PREFIX_RE = re.compile(r"^\[BOX64\]\s*")
+PREFIX_RE = re.compile(r"^\[BOX(?:64|32)\]\s*")
 
 NEW_INST_RE = re.compile(
-    r"^New Instruction x64:0x([0-9a-fA-F]+),\s*native:0x([0-9a-fA-F]+)"
+    r"^New Instruction x(?:64|86):0x([0-9a-fA-F]+),\s*native:0x([0-9a-fA-F]+)"
 )
 X64_DECODE_RE = re.compile(
     r"^0x([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(.*)$"

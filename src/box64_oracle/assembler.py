@@ -16,6 +16,16 @@ GPR_NAMES: Tuple[str, ...] = (
     "rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi",
     "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
 )
+GPR32_NAMES: Tuple[str, ...] = ("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi")
+_GPR64_TO_32: Dict[str, str] = {
+    "rax": "eax",
+    "rcx": "ecx",
+    "rdx": "edx",
+    "rbx": "ebx",
+    "rbp": "ebp",
+    "rsi": "esi",
+    "rdi": "edi",
+}
 XMM_NAMES: Tuple[str, ...] = tuple(f"xmm{i}" for i in range(16))
 YMM_NAMES: Tuple[str, ...] = tuple(f"ymm{i}" for i in range(16))
 
@@ -41,6 +51,7 @@ class BuiltElf:
     capture_state: bool = False
     capture_avx: bool = False
     scratch_reg: Optional[str] = None
+    m32: bool = False
 
 
 def parse_hex_bytes(spec: str) -> bytes:
@@ -134,6 +145,145 @@ def _normalize_asm_lines(asm: str) -> List[str]:
     return lines
 
 
+def _generate_assembly_source_32(
+    *,
+    asm: Optional[str],
+    hex_bytes: Optional[bytes],
+    syntax: str,
+    gprs: Dict[str, int],
+    xmms: Dict[str, Tuple[int, int]],
+    mxcsr: Optional[int],
+    scratch_reg: Optional[str],
+    check_flags: bool,
+    flags_reg: str,
+) -> Tuple[str, Dict[str, object]]:
+    """Generate 32-bit i386 GNU assembler (.s) source for Box32 testing."""
+    norm_gprs: Dict[str, int] = {}
+    for k, v in gprs.items():
+        kl = k.lower()
+        if kl in GPR32_NAMES:
+            norm_gprs[kl] = v & 0xFFFFFFFF
+        elif kl in _GPR64_TO_32:
+            norm_gprs[_GPR64_TO_32[kl]] = v & 0xFFFFFFFF
+        elif kl in GPR_NAMES:
+            # Drop r8-r15 from 64-bit seeded state in 32-bit mode
+            continue
+        else:
+            raise ValueError(f"Unsupported 32-bit GPR: {k!r}")
+
+    scratch_reg_l: Optional[str] = None
+    if scratch_reg:
+        sl = scratch_reg.lower()
+        scratch_reg_l = _GPR64_TO_32.get(sl, sl)
+        if scratch_reg_l not in GPR32_NAMES:
+            raise ValueError(f"Unsupported 32-bit scratch register: {scratch_reg!r}")
+
+    fl = flags_reg.lower()
+    if fl == "r15":
+        flags_reg_l = "esi" if scratch_reg_l == "ebp" else "ebp"
+    else:
+        flags_reg_l = _GPR64_TO_32.get(fl, fl)
+    if check_flags and flags_reg_l not in GPR32_NAMES:
+        raise ValueError(f"Unsupported 32-bit flags capture register: {flags_reg!r}")
+
+    rodata: List[str] = [".section .rodata", ".align 16"]
+    init_code: List[str] = []
+
+    if mxcsr is not None:
+        rodata.append("__oracle_mxcsr:")
+        rodata.append(f"    .long 0x{mxcsr & 0xFFFFFFFF:08x}")
+        init_code.append("    ldmxcsr DWORD PTR [__oracle_mxcsr]")
+
+    for reg, (lo, hi) in sorted(xmms.items()):
+        idx = int(reg[3:])
+        if idx >= 8:
+            continue
+        lbl = f"__oracle_{reg}"
+        rodata.append(".align 16")
+        rodata.append(f"{lbl}:")
+        rodata.append(f"    .quad 0x{lo:016x}, 0x{hi:016x}")
+        init_code.append(f"    movdqa {reg}, XMMWORD PTR [{lbl}]")
+
+    init_code.append("    push 0x202")
+    init_code.append("    popfd")
+
+    for reg in GPR32_NAMES:
+        if scratch_reg_l and reg == scratch_reg_l:
+            continue
+        if reg in norm_gprs:
+            init_code.append(f"    mov {reg}, 0x{norm_gprs[reg]:08x}")
+
+    if scratch_reg_l:
+        init_code.append(f"    lea {scratch_reg_l}, [__oracle_scratch + 2048]")
+
+    body: List[str] = []
+    if hex_bytes is not None:
+        byte_list = ", ".join(f"0x{b:02x}" for b in hex_bytes)
+        body.append(f"    .byte {byte_list}")
+    else:
+        assert asm is not None
+        if syntax == "att":
+            body.append(".att_syntax prefix")
+        for line in _normalize_asm_lines(asm):
+            body.append(f"    {line}")
+        if syntax == "att":
+            body.append(".intel_syntax noprefix")
+
+    out: List[str] = [
+        ".code32",
+        ".intel_syntax noprefix",
+        *rodata,
+        ".bss",
+        ".align 64",
+        "__oracle_scratch:",
+        "    .skip 4096",
+        ".text",
+        ".globl _start",
+        ".globl __oracle_test_start",
+        ".globl __oracle_snippet_end",
+        ".globl __oracle_test_end",
+        "_start:",
+        *init_code,
+        "__oracle_test_start:",
+        *body,
+        "__oracle_snippet_end:",
+    ]
+    if check_flags:
+        out.extend([
+            ".globl __oracle_flags_push",
+            ".globl __oracle_flags_pop",
+            "__oracle_flags_push:",
+            "    pushfd",
+            "__oracle_flags_pop:",
+            f"    pop {flags_reg_l}",
+        ])
+    out.extend([
+        "__oracle_test_end:",
+        "    mov eax, 252",
+        "    xor ebx, ebx",
+        "    int 0x80",
+        "",
+    ])
+
+    initial_state: Dict[str, object] = {
+        "m32": True,
+        "gprs": {k: f"0x{v:08x}" for k, v in sorted(norm_gprs.items()) if k != scratch_reg_l},
+        "xmms": {
+            k: f"0x{hi:016x}_{lo:016x}"
+            for k, (lo, hi) in sorted(xmms.items())
+            if int(k[3:]) < 8
+        },
+        "ymms": {},
+        "mxcsr": f"0x{mxcsr & 0xFFFFFFFF:08x}" if mxcsr is not None else None,
+        "scratch_reg": scratch_reg_l,
+        "check_flags": check_flags,
+        "flags_reg": flags_reg_l if check_flags else None,
+        "capture_state": False,
+        "capture_avx": False,
+    }
+    return "\n".join(out), initial_state
+
+
 def generate_assembly_source(
     *,
     asm: Optional[str] = None,
@@ -148,12 +298,26 @@ def generate_assembly_source(
     flags_reg: str = "r15",
     capture_state: bool = False,
     capture_avx: bool = False,
+    m32: bool = False,
 ) -> Tuple[str, Dict[str, object]]:
     """Generate GNU assembler (.s) source wrapping the snippet in a minimal static ELF."""
     if (asm is None) == (hex_bytes is None):
         raise ValueError("Provide exactly one of 'asm' or 'hex_bytes'")
     if syntax not in ("intel", "att"):
         raise ValueError(f"Unsupported syntax: {syntax!r}")
+
+    if m32:
+        return _generate_assembly_source_32(
+            asm=asm,
+            hex_bytes=hex_bytes,
+            syntax=syntax,
+            gprs=gprs or {},
+            xmms={k.lower(): v for k, v in (xmms or {}).items()},
+            mxcsr=mxcsr,
+            scratch_reg=scratch_reg,
+            check_flags=check_flags,
+            flags_reg=flags_reg,
+        )
 
     gprs = {k.lower(): v for k, v in (gprs or {}).items()}
     xmms = {k.lower(): v for k, v in (xmms or {}).items()}
@@ -440,10 +604,13 @@ def build_test_elf(
     flags_reg: str = "r15",
     capture_state: bool = False,
     capture_avx: bool = False,
+    m32: bool = False,
     assembler_bin: str = "as",
     linker_bin: str = "ld",
 ) -> BuiltElf:
-    """Assemble and link a minimal static x86_64 ELF in work_dir."""
+    """Assemble and link a minimal static x86_64 (or i386 with m32=True) ELF in work_dir."""
+    eff_capture_state = capture_state and not m32
+    eff_capture_avx = capture_avx and not m32
     asm_source, initial_state = generate_assembly_source(
         asm=asm,
         hex_bytes=hex_bytes,
@@ -455,16 +622,18 @@ def build_test_elf(
         scratch_reg=scratch_reg,
         check_flags=check_flags,
         flags_reg=flags_reg,
-        capture_state=capture_state,
-        capture_avx=capture_avx,
+        capture_state=eff_capture_state,
+        capture_avx=eff_capture_avx,
+        m32=m32,
     )
     src_path = work_dir / "oracle_test.s"
     obj_path = work_dir / "oracle_test.o"
     elf_path = work_dir / "oracle_test"
     src_path.write_text(asm_source, encoding="utf-8")
 
+    as_flag = "--32" if m32 else "-64"
     as_proc = subprocess.run(
-        [assembler_bin, "-64", str(src_path), "-o", str(obj_path)],
+        [assembler_bin, as_flag, str(src_path), "-o", str(obj_path)],
         capture_output=True,
         text=True,
     )
@@ -473,8 +642,12 @@ def build_test_elf(
             f"Assembler ({assembler_bin}) failed:\n{as_proc.stderr.strip() or as_proc.stdout.strip()}"
         )
 
+    ld_cmd = [linker_bin]
+    if m32:
+        ld_cmd.extend(["-m", "elf_i386"])
+    ld_cmd.extend(["-static", "-nostdlib", str(obj_path), "-o", str(elf_path)])
     ld_proc = subprocess.run(
-        [linker_bin, "-static", "-nostdlib", str(obj_path), "-o", str(elf_path)],
+        ld_cmd,
         capture_output=True,
         text=True,
     )
@@ -491,6 +664,8 @@ def build_test_elf(
     flags_pop_addr = syms.get("__oracle_flags_pop")
     disasm = _disassemble_range(elf_path, test_start, snippet_end)
 
+    eff_flags_reg = initial_state.get("flags_reg")
+    eff_scratch_reg = initial_state.get("scratch_reg")
     return BuiltElf(
         elf_path=elf_path,
         asm_source=asm_source,
@@ -499,10 +674,11 @@ def build_test_elf(
         snippet_end=snippet_end,
         flags_push_addr=flags_push_addr,
         flags_pop_addr=flags_pop_addr,
-        flags_reg=flags_reg.lower() if check_flags else None,
+        flags_reg=str(eff_flags_reg) if isinstance(eff_flags_reg, str) else None,
         disassembly=disasm,
         initial_state=initial_state,
-        capture_state=capture_state,
-        capture_avx=capture_avx,
-        scratch_reg=scratch_reg.lower() if scratch_reg else None,
+        capture_state=eff_capture_state,
+        capture_avx=eff_capture_avx,
+        scratch_reg=str(eff_scratch_reg) if isinstance(eff_scratch_reg, str) else None,
+        m32=m32,
     )

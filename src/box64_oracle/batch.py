@@ -365,6 +365,7 @@ def run_batch(
     flags_reg: str,
     capture_state: bool,
     capture_avx: bool,
+    m32: bool = False,
     config: RunConfig,
     fail_fast: bool = False,
     include_raw: bool = False,
@@ -400,6 +401,7 @@ def run_batch(
                     flags_reg=flags_reg,
                     capture_state=capture_state,
                     capture_avx=capture_avx,
+                    m32=m32,
                 )
             except (AssemblyError, ValueError, OSError) as exc:
                 errored += 1

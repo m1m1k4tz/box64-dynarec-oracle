@@ -86,6 +86,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Assembly syntax for --asm (default: intel).",
     )
     p.add_argument(
+        "--m32",
+        "--box32",
+        dest="m32",
+        action="store_true",
+        help="Assemble and link a 32-bit i386 (ELFCLASS32) test binary for Box32 DynaRec verification.",
+    )
+    p.add_argument(
         "--arch",
         choices=sorted(ARCH_PROFILES.keys()),
         default="arm64",
@@ -383,9 +390,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     mentions_ymm = bool(args.asm and YMM_MENTION_RE.search(args.asm))
-    effective_seed_avx = bool(args.seed_avx or mentions_ymm or base_ymms)
-    capture_state = bool(args.compare_native or args.cosim_3527)
-    capture_avx = bool(args.capture_avx or (capture_state and effective_seed_avx))
+    effective_seed_avx = bool(args.seed_avx or mentions_ymm or base_ymms) and not args.m32
+    capture_state = bool(args.compare_native or args.cosim_3527) and not args.m32
+    capture_avx = bool(args.capture_avx or (capture_state and effective_seed_avx)) and not args.m32
 
     config = RunConfig(
         arch=args.arch,
@@ -405,7 +412,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         nohostext=args.nohostext,
         dynarec_test=not args.no_dynarec_test,
         full_range=args.full_range,
-        compare_native=args.compare_native,
+        compare_native=args.compare_native and not args.m32,
         ignore_mxcsr_flags=args.ignore_mxcsr_flags,
         extra_env=extra_env,
         timeout_sec=args.timeout,
@@ -520,6 +527,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flags_reg=args.flags_reg,
             capture_state=capture_state,
             capture_avx=capture_avx,
+            m32=args.m32,
             batch_cases=batch_cases,
             fail_fast=args.fail_fast,
             include_raw=args.include_raw,
@@ -545,6 +553,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 flags_reg=args.flags_reg,
                 capture_state=capture_state,
                 capture_avx=capture_avx,
+                m32=args.m32,
                 config=config,
                 fail_fast=args.fail_fast,
                 include_raw=args.include_raw,
@@ -592,6 +601,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 flags_reg=args.flags_reg,
                 capture_state=capture_state,
                 capture_avx=capture_avx,
+                m32=args.m32,
             )
         except (AssemblyError, ValueError, OSError) as exc:
             _emit_json({"status": "error", "error": str(exc)}, args.compact)

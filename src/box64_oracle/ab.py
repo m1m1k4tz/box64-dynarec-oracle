@@ -47,6 +47,7 @@ def _run_single_or_batch(
     flags_reg: str,
     capture_state: bool,
     capture_avx: bool,
+    m32: bool,
     batch_cases: Optional[Sequence[BatchCase]],
     fail_fast: bool,
     include_raw: bool,
@@ -62,6 +63,7 @@ def _run_single_or_batch(
             flags_reg=flags_reg,
             capture_state=capture_state,
             capture_avx=capture_avx,
+            m32=m32,
             config=config,
             fail_fast=fail_fast,
             include_raw=include_raw,
@@ -82,6 +84,7 @@ def _run_single_or_batch(
             flags_reg=flags_reg,
             capture_state=capture_state,
             capture_avx=capture_avx,
+            m32=m32,
         )
         rep: OracleReport = run_oracle(built, config, include_raw=include_raw)
         return rep.to_dict()
@@ -185,14 +188,14 @@ def run_ab_harness(
     flags_reg: str = "r15",
     capture_state: bool = False,
     capture_avx: bool = False,
+    m32: bool = False,
     batch_cases: Optional[Sequence[BatchCase]] = None,
     fail_fast: bool = False,
     include_raw: bool = False,
 ) -> Dict[str, object]:
     """Run an A/B and/or multi-profile RV64 matrix harness with optional #3527 cosim diagnostics."""
-    qemu_bin: Optional[str] = None
     try:
-        qemu_bin, _ = resolve_qemu_and_sysroot(
+        resolve_qemu_and_sysroot(
             base_config.arch, base_config.qemu_bin, base_config.sysroot, base_config.use_qemu
         )
     except (ValueError, FileNotFoundError) as exc:
@@ -219,8 +222,9 @@ def run_ab_harness(
         scratch_reg=scratch_reg,
         check_flags=check_flags,
         flags_reg=flags_reg,
-        capture_state=capture_state or cosim_3527,
-        capture_avx=capture_avx,
+        capture_state=(capture_state or cosim_3527) and not m32,
+        capture_avx=capture_avx and not m32,
+        m32=m32,
         batch_cases=batch_cases,
         fail_fast=fail_fast,
         include_raw=include_raw,
@@ -238,8 +242,15 @@ def run_ab_harness(
         profile_name = prof.name if prof else (base_config.rv64_profile or "default")
         qemu_cpu = prof.qemu_cpu if prof else base_config.qemu_cpu
 
-        if qemu_bin and qemu_cpu:
-            supported, reason = probe_qemu_cpu_support(qemu_bin, qemu_cpu)
+        prof_qemu_bin, _ = resolve_qemu_and_sysroot(
+            base_config.arch,
+            base_config.qemu_bin,
+            base_config.sysroot,
+            base_config.use_qemu,
+            qemu_cpu=qemu_cpu,
+        )
+        if prof_qemu_bin and qemu_cpu:
+            supported, reason = probe_qemu_cpu_support(prof_qemu_bin, qemu_cpu)
             if not supported:
                 skipped += 1
                 entries.append(
