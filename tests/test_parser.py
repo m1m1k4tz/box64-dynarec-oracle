@@ -221,6 +221,25 @@ class TestParser(unittest.TestCase):
         self.assertEqual(summary["emu_zero_store_count"], 2)
         self.assertEqual(summary["vsetvli_count"], 1)
 
+    def test_parse_pre_meta_willwrite_fences_and_skip_test_step(self) -> None:
+        sample = (
+            "[BOX64] New Instruction x64:0x40113b, native:0x2aaaabfe02f0\n"
+            "\t0230000f\tFENCE          \n"
+            "[BOX64] TEST STEP ----\n"
+            "\t0330000f\tFENCE          \n"
+            "\t00000013\tNOP\n"
+            "[BOX64] 0x40113b: 48 89 44 24 08  MOV Ed, Gd\n"
+            "[BOX64] 0x2aaaabfe02f0: 2 emitted opcodes, inst=37, barrier=0\n"
+            "\t0104b423\tSD              rax_a6, rsp_s1, 0x8(8)\n"
+        )
+        dumped = parse_dynarec_dump(sample)
+        inst = dumped[0x40113B]
+        self.assertEqual([h.disasm for h in inst.host_instructions], ["FENCE", "SD rax_a6, rsp_s1, 0x8(8)"])
+        summary = summarize_host_disassembly([inst])
+        self.assertEqual(summary["host_inst_count"], 2)
+        self.assertEqual(summary["fence_count"], 1)
+        self.assertEqual(summary["mem_op_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

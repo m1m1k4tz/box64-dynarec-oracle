@@ -26,6 +26,7 @@ EMITTING_BLOCK_RE = re.compile(
 HOST_INST_RE = re.compile(r"^\t([0-9a-fA-F]{4,8})\t(.+)$")
 CACHE_TRANSFORM_START_RE = re.compile(r"^\s*Cache Transform\s*-+")
 CACHE_TRANSFORM_END_RE = re.compile(r"^\s*-+\s*Cache Transform\s*$")
+TEST_STEP_RE = re.compile(r"^\s*TEST STEP\s*-+")
 EMU_ZERO_STORE_RE = re.compile(r"^(?:SD|SW)\s+(?:zero|x0)\s*,\s*emu_", re.IGNORECASE)
 
 BANNER_RE = re.compile(
@@ -196,6 +197,7 @@ def parse_dynarec_dump(output: str) -> Dict[int, DumpedInstruction]:
     current: Optional[DumpedInstruction] = None
     seen_meta = False
     in_cache_transform = False
+    in_test_step = False
 
     for raw_line in output.splitlines():
         stripped = _strip_prefix(raw_line)
@@ -208,6 +210,7 @@ def parse_dynarec_dump(output: str) -> Dict[int, DumpedInstruction]:
             dumped[x64_addr] = current
             seen_meta = False
             in_cache_transform = False
+            in_test_step = False
             continue
 
         if current is None:
@@ -226,32 +229,59 @@ def parse_dynarec_dump(output: str) -> Dict[int, DumpedInstruction]:
             current.metadata = m_meta.group(4).strip()
             seen_meta = True
             in_cache_transform = False
+            in_test_step = False
             continue
 
-        # Only record host instructions emitted for this x64 opcode (after the metadata line),
-        # skipping block-entry test hook instructions emitted before the x64 decode header.
-        if seen_meta:
-            if CACHE_TRANSFORM_START_RE.match(stripped):
-                current.cache_transform_count += 1
-                in_cache_transform = True
+        if not seen_meta:
+            if TEST_STEP_RE.match(stripped):
+                in_test_step = True
                 continue
-            if CACHE_TRANSFORM_END_RE.match(stripped):
-                in_cache_transform = False
-                continue
-            m_host = HOST_INST_RE.match(raw_line)
-            if m_host:
-                current.host_instructions.append(
-                    HostInstruction(
-                        encoding=m_host.group(1).strip(),
-                        disasm=" ".join(m_host.group(2).split()),
-                    )
-                )
-                if in_cache_transform:
-                    current.cache_transform_inst_count += 1
-            elif stripped.startswith("Stopping block") or "Emitting " in stripped:
+            if stripped.startswith("Stopping block") or "Emitting " in stripped:
                 current = None
                 seen_meta = False
                 in_cache_transform = False
+                in_test_step = False
+                continue
+            # Box64 emits pred_sz>1 SMEND(), WILLWRITE(), and volatile fences in
+            # dynarec_native_pass.c before INST_NAME prints the decode/meta lines.
+            # Keep those real barriers while still skipping GOTEST and TEST STEP hooks.
+            if not in_test_step:
+                m_host = HOST_INST_RE.match(raw_line)
+                if m_host:
+                    disasm_norm = " ".join(m_host.group(2).split())
+                    parts = disasm_norm.split()
+                    if parts and parts[0].upper().rstrip(",") in _FENCE_EXACT:
+                        current.host_instructions.append(
+                            HostInstruction(
+                                encoding=m_host.group(1).strip(),
+                                disasm=disasm_norm,
+                            )
+                        )
+            continue
+
+        # Record host instructions emitted for this x64 opcode after the metadata line.
+        if CACHE_TRANSFORM_START_RE.match(stripped):
+            current.cache_transform_count += 1
+            in_cache_transform = True
+            continue
+        if CACHE_TRANSFORM_END_RE.match(stripped):
+            in_cache_transform = False
+            continue
+        m_host = HOST_INST_RE.match(raw_line)
+        if m_host:
+            current.host_instructions.append(
+                HostInstruction(
+                    encoding=m_host.group(1).strip(),
+                    disasm=" ".join(m_host.group(2).split()),
+                )
+            )
+            if in_cache_transform:
+                current.cache_transform_inst_count += 1
+        elif stripped.startswith("Stopping block") or "Emitting " in stripped:
+            current = None
+            seen_meta = False
+            in_cache_transform = False
+            in_test_step = False
 
     return dumped
 
