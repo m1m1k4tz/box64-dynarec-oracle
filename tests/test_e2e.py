@@ -204,6 +204,16 @@ class TestEndToEnd(unittest.TestCase):
         self.assertGreaterEqual(sum("STLUR" in d for d in max_sm1_stores), 3, max_sm1_stores)
         self.assertEqual(sum("DMB" in d for d in max_sm1_stores), 0, max_sm1_stores)
 
+        # Store 1 -> Load -> Store 2 (not last_write) -> Store 3: Load->Store2 must have DMB ISHLD
+        sls_asm = (
+            "mov dword ptr [rdi], eax; "
+            "mov ebx, dword ptr [rdi+8]; "
+            "mov dword ptr [rdi+16], ecx; "
+            "mov dword ptr [rdi+24], edx"
+        )
+        a53_sm3_sls = run_case("cortex-a53", "3", sls_asm)
+        self.assertGreaterEqual(sum("DMB ISHLD" in d for d in a53_sm3_sls), 3, a53_sm3_sls)
+
     @unittest.skipUnless(
         RV64_BOX64 and Path(RV64_BOX64).is_file() and shutil.which("qemu-riscv64"),
         "Set BOX64_RV64_BIN and install qemu-riscv64 to run RV64 E2E tests",
@@ -241,6 +251,15 @@ class TestEndToEnd(unittest.TestCase):
 
         sm1_stores = run_case("1", stores_asm)
         self.assertGreaterEqual(sum("FENCE" in d for d in sm1_stores), 3, sm1_stores)
+
+        sls_asm = (
+            "mov dword ptr [rdi], eax; "
+            "mov ebx, dword ptr [rdi+8]; "
+            "mov dword ptr [rdi+16], ecx; "
+            "mov dword ptr [rdi+24], edx"
+        )
+        sm3_sls = run_case("3", sls_asm)
+        self.assertGreaterEqual(sum("FENCE" in d for d in sm3_sls), 5, sm3_sls)
 
 
 if __name__ == "__main__":
